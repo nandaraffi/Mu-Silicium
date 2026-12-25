@@ -1,0 +1,15 @@
+name: Intip driver ingres
+on: workflow_dispatch
+jobs:
+  intip:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - run: |
+          cd Binaries/ingres
+          ls -l QcomPkg/Drivers/DisplayDxe
+          cat QcomPkg/Drivers/DisplayDxe/DisplayDxe.inf
+          echo "Jumlah driver: $(ls QcomPkg/Drivers | wc -l)"
+          echo "Jumlah RawFiles: $(ls RawFiles | wc -l)"
