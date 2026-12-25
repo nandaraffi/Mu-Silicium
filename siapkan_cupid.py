@@ -5,8 +5,14 @@ zipfile.ZipFile('cupid_bin.zip').extractall('/tmp/c')
 shutil.copytree('Binaries/ingres', 'Binaries/cupid', dirs_exist_ok=True)
 
 PETA = {
+    'ChipInfoDxe': 'ChipInfo',
+    'DALSYSDxe': 'DALSys',
     'GLinkDxe': 'GlinkDxe',
+    'HALIOMMUDxe': 'HALIOMMU',
+    'HWIODxe': 'HWIODxeDriver',
     'I2CDxe': 'I2C',
+    'PlatformInfoDxe': 'PlatformInfoDxeDriver',
+    'SPIDxe': 'SPI',
     'SPMIDxe': 'SPMI',
     'TLMMDxe': 'DALTLMM',
     'XhciPciEmulationDxe': 'XhciPciEmulation',
