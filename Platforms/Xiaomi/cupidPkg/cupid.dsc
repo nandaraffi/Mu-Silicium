@@ -44,8 +44,8 @@
   #
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemManufacturer|"Xiaomi"
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemModel|"Poco F4 GT"
-  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemRetailModel|"ingres"
-  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemRetailSku|"Poco_F4_GT_ingres"
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemRetailModel|"cupid"
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemRetailSku|"Xiaomi_12_cupid"
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemBoardModel|"Poco F4 GT"
 
   #

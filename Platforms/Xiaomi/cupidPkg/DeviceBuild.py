@@ -27,7 +27,7 @@ class CommonPlatform ():
     PackagesSupported = ("cupidPkg")
     ArchSupported = ("AARCH64")
     TargetsSupported = ("DEBUG", "RELEASE")
-    Scopes = ('ingres', 'gcc_aarch64_linux', 'edk2-build')
+    Scopes = ('cupid', 'gcc_aarch64_linux', 'edk2-build')
     WorkspaceRoot = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
     PackagesPath = (
         "Platforms/Xiaomi",
@@ -101,7 +101,7 @@ class SettingsManager (UpdateSettingsManager, SetupSettingsManager, PrEvalSettin
         return ("cupidPkg/cupid.dsc", {})
 
     def GetName (self):
-        return "ingres"
+        return "cupid"
 
     def GetPackagesPath (self):
         return CommonPlatform.PackagesPath
@@ -144,7 +144,7 @@ class PlatformBuilder (UefiBuilder, BuildSettingsManager):
     def SetPlatformEnv (self):
         logging.debug ("PlatformBuilder SetPlatformEnv")
 
-        self.env.SetValue ("PRODUCT_NAME", "ingres", "Platform Hardcoded")
+        self.env.SetValue ("PRODUCT_NAME", "cupid", "Platform Hardcoded")
         self.env.SetValue ("ACTIVE_PLATFORM", "cupidPkg/cupid.dsc", "Platform Hardcoded")
         self.env.SetValue ("TARGET_ARCH", "AARCH64", "Platform Hardcoded")
         self.env.SetValue ("TOOL_CHAIN_TAG", "CLANGPDB", "set default to clangpdb")
