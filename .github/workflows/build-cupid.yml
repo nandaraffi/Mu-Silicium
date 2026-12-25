@@ -18,8 +18,9 @@ jobs:
           sed -i '/UsbfnDwc3Dxe\.inf/d; /UsbDeviceDxe\.inf/d; /UsbMsdDxe\.inf/d' $P/Include/DXE.inc $P/Include/APRIORI.inc
           M=$P/Library/MemoryMapLib/MemoryMapLib.c
           sed -i '/"UEFI FD Reserved"/a\  {"CPU Vectors", 0xA7600000, 0x00001000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},' $M
-          D=QcomPkg/Drivers/ClockDxe
-          cp Binaries/ingres/$D/* Binaries/cupid/$D/
+          for D in ClockDxe UsbConfigDxe UsbInitDxe UsbPwrCtrlDxe XhciPciEmulationDxe XhciDxe; do
+            cp -rf Binaries/ingres/QcomPkg/Drivers/$D/* Binaries/cupid/QcomPkg/Drivers/$D/
+          done
       - run: sudo apt-get update
       - run: ./setup_env.sh -p apt
       - run: pip install -r pip-requirements.txt
