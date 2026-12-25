@@ -1,0 +1,26 @@
+name: Build UEFI
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: Codename perangkat
+        required: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: ./setup_env.sh -p apt
+      - run: pip install -r pip-requirements.txt
+      - run: python3 build_uefi.py -d ${{ inputs.device }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uefi
+          path: |
+            *.img
+            Build/**/*.img
