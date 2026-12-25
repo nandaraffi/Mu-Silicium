@@ -16,7 +16,7 @@ jobs:
           if ! command -v llvm-objdump >/dev/null 2>&1 && ! ls /usr/bin/llvm-objdump* >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y llvm || true
           fi
-      - name: Analisa xref penuh (termasuk .text) & gUsbControllerInitGuid
+      - name: Ekstrak tabel mode USB, VBUS, dan DriverBindingStart
         shell: python
         run: |
           import glob, os, re, shutil, struct, subprocess, uuid
@@ -44,12 +44,6 @@ jobs:
                   secs.append((nm, sva, vsz, rptr, rsz, chars))
               return ib, ib + entry_rva, secs
 
-          def off_to_va(secs, ib, off):
-              for nm, sva, vsz, rptr, rsz, chars in secs:
-                  if rptr <= off < rptr + rsz:
-                      return ib + sva + (off - rptr)
-              return None
-
           def va_to_off(secs, ib, va):
               rva = va - ib if va >= ib else va
               for nm, sva, vsz, rptr, rsz, chars in secs:
@@ -59,78 +53,65 @@ jobs:
                           return off
               return None
 
-          def sec_info(obj, path):
-              if not obj:
-                  return ''
-              r = subprocess.run([obj, '-h', path], capture_output=True, text=True)
-              return (r.stdout or r.stderr).strip() + '\n'
+          def read_bytes(d, secs, ib, va, n):
+              off = va_to_off(secs, ib, va)
+              if off is None or off + n > len(d):
+                  return b''
+              return d[off:off+n]
 
-          def disasm_va(obj, path, sva, eva, max_chars=2400):
+          def disasm_va(obj, path, sva, eva, max_chars=5000):
               sva &= ~3
               eva = (eva + 3) & ~3
-              if eva <= sva:
-                  return ''
-              if not obj:
-                  return f'  (objdump tidak ada, VA 0x{sva:x}..0x{eva:x})\n'
+              if not obj or eva <= sva:
+                  return f'  (skip 0x{sva:x}..0x{eva:x})\n'
               r = subprocess.run(
                   [obj, '-d', f'--start-address=0x{sva:x}', f'--stop-address=0x{eva:x}', path],
                   capture_output=True, text=True
               )
               txt = r.stdout or r.stderr
-              lines = [ln for ln in txt.splitlines() if re.match(r'\s*[0-9a-f]+:', ln)]
+              lines = []
+              for ln in txt.splitlines():
+                  if re.match(r'\s*[0-9a-f]+:', ln):
+                      ln = re.sub(r'\s*<[^>]+>', '', ln)
+                      ln = re.sub(r'\t+', ' ', ln.strip())
+                      ln = re.sub(r':\s+[0-9a-f]{8}\s+', ': ', ln)
+                      lines.append('  ' + ln)
               out = '\n'.join(lines)
-              return out[:max_chars] + ('\n  ...(dipotong)' if len(out) > max_chars else '') + '\n'
+              if len(out) > max_chars:
+                  out = out[:max_chars] + '\n  ...(dipotong)'
+              return out + '\n'
 
-          def build_target_map(d, ib, secs, rx_ascii, rx_u16=None, guids=()):
-              tmap = {}
-              for nm, sva, vsz, rptr, rsz, chars in secs:
-                  chunk = d[rptr:rptr+rsz]
-                  if rx_ascii:
-                      for m in re.finditer(rb'[ -~]{4,140}', chunk):
-                          s = m.group(0).decode('ascii', 'ignore')
-                          if rx_ascii.search(s):
-                              va = off_to_va(secs, ib, rptr + m.start())
-                              if va is not None:
-                                  tmap[va] = f'ASC:{s}'
-                  if rx_u16:
-                      for m in re.finditer(rb'(?:[ -~]\x00){4,80}', chunk):
-                          s = m.group(0).decode('utf-16le', 'ignore')
-                          if rx_u16.search(s):
-                              va = off_to_va(secs, ib, rptr + m.start())
-                              if va is not None:
-                                  tmap[va] = f'U16:{s}'
-                  for label, uid in guids:
-                      needle = uuid.UUID(uid).bytes_le
-                      pos = 0
-                      while True:
-                          idx = chunk.find(needle, pos)
-                          if idx == -1:
-                              break
-                          va = off_to_va(secs, ib, rptr + idx)
-                          if va is not None:
-                              tmap[va] = f'GUID:{label}'
-                          pos = idx + 1
-              return tmap
+          def follow_thunk(d, ib, secs, fn_va):
+              off = va_to_off(secs, ib, fn_va)
+              if off is None:
+                  return None
+              for i in range(6):
+                  cur_va = fn_va + i * 4
+                  cur_off = off + i * 4
+                  if cur_off + 4 > len(d):
+                      break
+                  insn = struct.unpack_from('<I', d, cur_off)[0]
+                  if (insn & 0xFC000000) == 0x14000000:
+                      imm26 = insn & 0x3FFFFFF
+                      if imm26 & (1 << 25):
+                          imm26 -= (1 << 26)
+                      return cur_va + (imm26 << 2)
+              return None
 
-          def find_xrefs(path, rx_ascii=None, rx_u16=None, guids=()):
-              d = open(path, 'rb').read()
-              ib, entry, secs = parse_pe(d)
-              tmap = build_target_map(d, ib, secs, rx_ascii, rx_u16, guids)
-              hits = []
+          def find_strs_in_range(d, ib, secs, sva, eva):
+              found = []
               seen = set()
-              def add_hit(pc, tgt):
-                  key = (pc, tgt)
-                  if tgt in tmap and key not in seen:
-                      seen.add(key)
-                      hits.append((pc, tgt, tmap[tgt]))
-
-              for nm, sva, vsz, rptr, rsz, chars in secs:
+              for nm, sva_s, vsz, rptr, rsz, chars in secs:
                   if not (chars & 0x20000000):
                       continue
+                  s_start = max(sva, ib + sva_s)
+                  s_end = min(eva, ib + sva_s + rsz)
+                  if s_start >= s_end:
+                      continue
                   recent = {}
-                  for o in range(rptr, rptr + rsz - 3, 4):
-                      pc = ib + sva + (o - rptr)
-                      insn = struct.unpack_from('<I', d, o)[0]
+                  for va in range(s_start, s_end - 3, 4):
+                      off = rptr + (va - (ib + sva_s))
+                      insn = struct.unpack_from('<I', d, off)[0]
                       if (insn & 0x9F000000) == 0x90000000:
                           rd = insn & 0x1F
                           immlo = (insn >> 29) & 0x3
@@ -138,161 +119,116 @@ jobs:
                           imm = (immhi << 2) | immlo
                           if imm & (1 << 20):
                               imm -= (1 << 21)
-                          page = (pc & ~0xFFF) + (imm << 12)
-                          recent[rd] = (pc, page)
-                      elif (insn & 0x9F000000) == 0x10000000:
-                          immlo = (insn >> 29) & 0x3
-                          immhi = (insn >> 5) & 0x7FFFF
-                          imm = (immhi << 2) | immlo
-                          if imm & (1 << 20):
-                              imm -= (1 << 21)
-                          add_hit(pc, pc + imm)
+                          recent[rd] = (va, (va & ~0xFFF) + (imm << 12))
                       elif (insn & 0xFFC00000) == 0x91000000:
                           rn = (insn >> 5) & 0x1F
                           rd = insn & 0x1F
                           imm12 = (insn >> 10) & 0xFFF
-                          if rn in recent and pc - recent[rn][0] <= 0x60:
-                              add_hit(pc, recent[rn][1] + imm12)
+                          if rn in recent and va - recent[rn][0] <= 0x40:
+                              tgt = recent[rn][1] + imm12
+                              toff = va_to_off(secs, ib, tgt)
+                              if toff is not None and toff < len(d):
+                                  end = d.find(b'\x00', toff, min(len(d), toff + 96))
+                                  raw = d[toff:end if end != -1 else toff + 64]
+                                  if len(raw) >= 4 and all(32 <= b < 127 for b in raw):
+                                      s = raw.decode('ascii')
+                                      if s not in seen and s != '!EFI_ERROR (Status)':
+                                          seen.add(s)
+                                          found.append(s)
                           if rd != rn:
                               recent.pop(rd, None)
-                      elif (insn & 0xFFC00000) in (0xF9400000, 0xB9400000, 0x39400000):
-                          rn = (insn >> 5) & 0x1F
-                          rd = insn & 0x1F
-                          imm12 = (insn >> 10) & 0xFFF
-                          scale = 8 if (insn & 0xFFC00000) == 0xF9400000 else (4 if (insn & 0xFFC00000) == 0xB9400000 else 1)
-                          if rn in recent and pc - recent[rn][0] <= 0x60:
-                              add_hit(pc, recent[rn][1] + imm12 * scale)
-                          if rd != rn:
-                              recent.pop(rd, None)
-              return d, ib, entry, secs, tmap, sorted(hits)
-
-          def merge_ranges(pcs, before=0x40, after=0x100, gap=0x60):
-              if not pcs:
-                  return []
-              rs = sorted((max(0, p - before), p + after) for p in pcs)
-              merged = [rs[0]]
-              for s, e in rs[1:]:
-                  if s <= merged[-1][1] + gap:
-                      merged[-1] = (merged[-1][0], max(merged[-1][1], e))
-                  else:
-                      merged.append((s, e))
-              return merged
+              return found[:8]
 
           obj = find_objdump()
-          USB_CFG_GUID = 'e722b03f-b250-42ce-8ebd-5bd51812d037'
-          USB_PWR_GUID = 'e07df17e-e79e-4150-9378-50623a14994a'
-          CHG_EX_GUID  = '6edc8a6d-2663-43cd-90ff-4621ffd10df5'
+          uc_p = 'Binaries/ingres/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.efi'
+          xp_p = 'Binaries/ingres/QcomPkg/Drivers/XhciPciEmulationDxe/XhciPciEmulationDxe.efi'
+          ui_p = 'Binaries/ingres/QcomPkg/Drivers/UsbInitDxe/UsbInitDxe.efi'
+          up_p = 'Binaries/ingres/QcomPkg/Drivers/UsbPwrCtrlDxe/UsbPwrCtrlDxe.efi'
 
-          bins = {
-              'XhciPci':   'Binaries/ingres/QcomPkg/Drivers/XhciPciEmulationDxe/XhciPciEmulationDxe.efi',
-              'UsbInit':   'Binaries/ingres/QcomPkg/Drivers/UsbInitDxe/UsbInitDxe.efi',
-              'UsbConfig': 'Binaries/ingres/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.efi',
-              'UsbPwr':    'Binaries/ingres/QcomPkg/Drivers/UsbPwrCtrlDxe/UsbPwrCtrlDxe.efi',
-          }
-
-          with open('cek_usb_abi2.txt', 'w', encoding='utf-8') as out:
+          with open('cek_usb_abi3.txt', 'w', encoding='utf-8') as out:
               def w(s=''):
                   out.write(s + '\n')
 
-              w(f'=== OBJDUMP: {obj} ===')
+              # 1. UsbConfigDxe data & jump table
+              d, (ib, entry, secs) = open(uc_p, 'rb').read(), parse_pe(open(uc_p, 'rb').read())
+              w('=== 1. USBCONFIGDXE DATA & JUMP TABLE ===')
+              vg = read_bytes(d, secs, ib, 0x13078, 16)
+              if len(vg) == 16:
+                  w(f'VendorGuid@0x13078 = {uuid.UUID(bytes_le=vg)}  raw={vg.hex(" ")}')
+              dm = read_bytes(d, secs, ib, 0x13334, 8)
+              w(f'DefaultPrimaryPort@0x13334 = {dm.hex(" ")}')
+              dm2 = read_bytes(d, secs, ib, 0xdf60, 8)
+              w(f'Flags@0xDF60 = {dm2.hex(" ")}')
+              jt = read_bytes(d, secs, ib, 0xf15c, 16)
+              if len(jt) == 16:
+                  offs = struct.unpack('<4i', jt)
+                  for idx, o in enumerate(offs):
+                      w(f'  UsbConfigPrimaryPort={idx+1} -> offset={o} -> VA=0x{0xf15c + o:x}')
+              tmpl = read_bytes(d, secs, ib, 0x131d8, 0xb8)
+              if tmpl:
+                  qs = struct.unpack(f'<{len(tmpl)//8}Q', tmpl)
+                  w('Template@0x131d8 (UsbCoreIfc):')
+                  for i, q in enumerate(qs):
+                      w(f'  +0x{i*8:02x}: 0x{q:x}')
 
-              # 1. XhciPciEmulationDxe -> mengungkap offset struct & argumen QcomUsbConfig
-              w('\n=== 1. XHCIPCIEMULATIONDXE (SECTION, XREF, DISASM) ===')
-              p = bins['XhciPci']
-              w(sec_info(obj, p))
-              d, ib, entry, secs, tmap, hits = find_xrefs(
-                  p,
-                  rx_ascii=re.compile(r'USB Config|host mode|core type|core base|InstallMultiple|BindingStart', re.I),
-                  guids=[('QcomUsbConfig', USB_CFG_GUID)],
-              )
-              w(f'ImageBase=0x{ib:x} Entry=0x{entry:x} Targets={len(tmap)} Xrefs={len(hits)}')
-              for va, lbl in sorted(tmap.items()):
-                  w(f'  TGT 0x{va:x}: {lbl}')
-              for pc, tgt, lbl in hits[:40]:
-                  w(f'  XREF 0x{pc:x} -> 0x{tgt:x} {lbl}')
-              pcs = [pc for pc, _, _ in hits]
-              for s, e in merge_ranges(pcs, before=0x60, after=0x160)[:5]:
-                  w(f'--- XhciPci 0x{s:x}..0x{e:x} ---')
-                  w(disasm_va(obj, p, s, e, 3600))
+              w('\n=== 2. USBCONFIGDXE PRIMARYPORT SWITCH (0x4190..0x4300) ===')
+              w(disasm_va(obj, uc_p, 0x4190, 0x4300, 5000))
 
-              # 2. UsbInitDxe -> kecil, tampilkan xref dan blok kode inti
-              w('\n=== 2. USBINITDXE (SECTION, XREF, DISASM) ===')
-              p = bins['UsbInit']
-              w(sec_info(obj, p))
-              d, ib, entry, secs, tmap, hits = find_xrefs(
-                  p,
-                  rx_ascii=re.compile(r'UsbInit|QcomUsbConfig|StartController|StopController|QueryCore|unable to install', re.I),
-                  guids=[('QcomUsbConfig', USB_CFG_GUID)],
-              )
-              w(f'ImageBase=0x{ib:x} Entry=0x{entry:x} Targets={len(tmap)} Xrefs={len(hits)}')
-              for pc, tgt, lbl in hits[:40]:
-                  w(f'  XREF 0x{pc:x} -> 0x{tgt:x} {lbl}')
-              for s, e in merge_ranges([pc for pc, _, _ in hits], before=0x50, after=0x140)[:5]:
-                  w(f'--- UsbInit 0x{s:x}..0x{e:x} ---')
-                  w(disasm_va(obj, p, s, e, 2600))
+              w('=== 3. USBCONFIGDXE TYPE-C TIMER CALLBACK (0x4500..0x45a8) ===')
+              w(disasm_va(obj, uc_p, 0x4500, 0x45a8, 2800))
 
-              # 3. UsbConfigDxe -> variabel UTF-16LE, ConnectSts/Role/Vbus, GUID install
-              w('\n=== 3. USBCONFIGDXE (VARIABEL, ROLE, VBUS, GUID) ===')
-              p = bins['UsbConfig']
-              w(sec_info(obj, p))
-              d, ib, entry, secs, tmap, hits = find_xrefs(
-                  p,
-                  rx_ascii=re.compile(r'ConnectSts|Data Role|UFP|DFP|UsbEnableVbus|EnableVbus|polling period|UsbStartDevice|Toggle|ConfigUsb.*Vbus|Usb30EnableVbus', re.I),
-                  rx_u16=re.compile(r'UsbConfigPrimaryPort|UsbCCLaneOverride|UsbfnEnableQcFnHLOS|EnableHighSpeedOnlyForPri|UsbfnForceComplianceMode', re.I),
-                  guids=[('QcomUsbConfig', USB_CFG_GUID), ('QcomUsbPwrCtrl', USB_PWR_GUID), ('ChargerEx', CHG_EX_GUID)],
-              )
-              w(f'ImageBase=0x{ib:x} Entry=0x{entry:x} Targets={len(tmap)} Xrefs={len(hits)}')
-              for va, lbl in sorted(tmap.items()):
-                  w(f'  TGT 0x{va:x}: {lbl}')
-              for pc, tgt, lbl in hits[:60]:
-                  w(f'  XREF 0x{pc:x} -> 0x{tgt:x} {lbl}')
-              # Prioritaskan disasm untuk U16 variable + GUID + EnableVbus + Data Role
-              prio_pcs = [pc for pc, _, lbl in hits if lbl.startswith(('U16:', 'GUID:')) or any(k in lbl for k in ('EnableVbus', 'DFP', 'UFP', 'polling'))]
-              for s, e in merge_ranges(prio_pcs, before=0x60, after=0x120)[:10]:
-                  w(f'--- UsbConfig 0x{s:x}..0x{e:x} ---')
-                  w(disasm_va(obj, p, s, e, 2400))
+              w('=== 4. USBCONFIGDXE INSTALL & MODETYPE (0x4b40..0x4df0) ===')
+              w(disasm_va(obj, uc_p, 0x4b40, 0x4df0, 7000))
 
-              # 4. UsbPwrCtrlDxe -> protokol daya USB / Vbus
-              w('\n=== 4. USBPWRCTRLDXE (XREF & DISASM) ===')
-              p = bins['UsbPwr']
-              w(sec_info(obj, p))
-              d, ib, entry, secs, tmap, hits = find_xrefs(
-                  p,
-                  rx_ascii=re.compile(r'Vbus|Vconn|TypeC|Type-C|Role|PortStatus|Otg|Error|Init|Start', re.I),
-                  guids=[('QcomUsbPwrCtrl', USB_PWR_GUID)],
-              )
-              w(f'ImageBase=0x{ib:x} Entry=0x{entry:x} Targets={len(tmap)} Xrefs={len(hits)}')
-              for va, lbl in sorted(tmap.items())[:30]:
-                  w(f'  TGT 0x{va:x}: {lbl}')
-              for pc, tgt, lbl in hits[:40]:
-                  w(f'  XREF 0x{pc:x} -> 0x{tgt:x} {lbl}')
-              prio_pwr = [pc for pc, _, lbl in hits if 'GUID:' in lbl or re.search(r'Vbus|TypeC|Role', lbl, re.I)]
-              for s, e in merge_ranges(prio_pwr, before=0x40, after=0x100)[:4]:
-                  w(f'--- UsbPwr 0x{s:x}..0x{e:x} ---')
-                  w(disasm_va(obj, p, s, e, 2000))
+              w('=== 5. USBCONFIGDXE TOGGLECONTROLLERMODE (0x5a80..0x5d60) ===')
+              w(disasm_va(obj, uc_p, 0x5a80, 0x5d60, 7500))
 
-              # 5. gUsbControllerInitGuid & referensi USB di Silicon/ + Platforms/Xiaomi/
-              w('\n=== 5. gUsbControllerInitGuid & REFERENSI SILICON/ + XIAOMI/ ===')
-              for root in ('Silicon', 'Platforms/Xiaomi'):
+              w('=== 6. USBCONFIGDXE USBENABLEVBUS (0x66e0..0x67f0) ===')
+              w(disasm_va(obj, uc_p, 0x66e0, 0x67f0, 3200))
+
+              # 7. XhciPciEmulationDxe DriverBindingStart
+              w('=== 7. XHCIPCIEMULATIONDXE BINDINGSTART (0x15b0..0x1920) ===')
+              w(disasm_va(obj, xp_p, 0x15b0, 0x1920, 9500))
+
+              # 8. UsbInitDxe StartController & Entry
+              w('=== 8. USBINITDXE STARTCONTROLLER & ENTRY (0x15c0..0x18c0) ===')
+              w(disasm_va(obj, ui_p, 0x15c0, 0x18c0, 7500))
+
+              # 9. UsbPwrCtrlDxe protocol struct table @ 0x80e8
+              w('=== 9. USBPWRCTRLDXE PROTOCOL TABLE @ 0x80e8 ===')
+              pd = open(up_p, 'rb').read()
+              pib, pentry, psecs = parse_pe(pd)
+              tbl = read_bytes(pd, psecs, pib, 0x80e8, 128)
+              if tbl:
+                  qs = struct.unpack(f'<{len(tbl)//8}Q', tbl)
+                  for i, q in enumerate(qs):
+                      off_s = f'+0x{i*8:02x}'
+                      if i == 0:
+                          w(f'  {off_s}: Revision = 0x{q:x}')
+                          continue
+                      tgt = follow_thunk(pd, pib, psecs, q) if q else None
+                      strs = find_strs_in_range(pd, pib, psecs, tgt, tgt + 0x200) if tgt else []
+                      if not strs and q:
+                          strs = find_strs_in_range(pd, pib, psecs, q, q + 0x120)
+                      w(f'  {off_s}: fn=0x{q:x} -> b=0x{tgt:x}  strs={strs}' if tgt else f'  {off_s}: fn=0x{q:x}  strs={strs}')
+
+              # 10. BootManager.c penuh & grep ConnectAll / ConnectController
+              w('\n=== 10. BOOTMANAGER.C (FULL) ===')
+              bm = 'Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c'
+              if os.path.exists(bm):
+                  w(open(bm, encoding='utf-8', errors='ignore').read())
+              w('=== GREP ConnectAll / ConnectController ===')
+              for root in ('Silicon/Silicium/SiliciumPkg/Library', 'Silicon/Qualcomm/QcomPkg/Library', 'Platforms/Xiaomi/cupidPkg'):
                   if not os.path.isdir(root):
                       continue
-                  for fp in sorted(glob.glob(f'{root}/**/*', recursive=True)):
-                      if not os.path.isfile(fp) or not fp.endswith(('.h', '.c', '.dec', '.dsc', '.inc', '.inf')):
-                          continue
+                  for fp in sorted(glob.glob(f'{root}/**/*.[ch]', recursive=True)):
                       txt = open(fp, encoding='utf-8', errors='ignore').read()
-                      if re.search(r'gUsbControllerInitGuid|QcomUsbConfig|UsbConfigPrimaryPort|UsbInitDxe|XhciPciEmulation', txt, re.I):
+                      hits = [f'{i}: {ln.strip()}' for i, ln in enumerate(txt.splitlines(), 1) if re.search(r'ConnectAll|ConnectController|UsbControllerInit', ln)]
+                      if hits:
                           w(f'FILE: {fp}')
-                          for i, ln in enumerate(txt.splitlines(), 1):
-                              if re.search(r'gUsbControllerInitGuid|QcomUsbConfig|UsbConfigPrimaryPort|UsbInitDxe|XhciPciEmulation|UsbConfigDxe', ln, re.I):
-                                  w(f'  {i}: {ln.strip()}')
-
-              # 6. Isi RawFiles/BDS_Menu.cfg & QcomChargerCfg.cfg (ringkas)
-              for cfg in ('BDS_Menu.cfg', 'QcomChargerCfg.cfg'):
-                  cp = f'Binaries/cupid/RawFiles/{cfg}'
-                  if os.path.exists(cp):
-                      w(f'\n=== 6. {cfg} ===')
-                      w(open(cp, encoding='utf-8', errors='ignore').read()[:3000])
+                          for h in hits:
+                              w('  ' + h)
       - uses: actions/upload-artifact@v4
         with:
-          name: cek-usb-abi2
-          path: cek_usb_abi2.txt
+          name: cek-usb-abi3
+          path: cek_usb_abi3.txt
