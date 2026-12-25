@@ -1,0 +1,30 @@
+name: Banding driver
+on: workflow_dispatch
+jobs:
+  banding:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - run: |
+          unzip -q cupid_bin.zip -d /tmp/c
+          cat > /tmp/b.py <<'EOF'
+          import glob, hashlib, os, re
+          h = lambda p: hashlib.md5(open(p,'rb').read()).hexdigest()
+          hp = {os.path.basename(p)[:-4]: h(p) for p in glob.glob('/tmp/c/Drivers/*/*.efi')}
+          sama = 0
+          for inf in sorted(glob.glob('Binaries/ingres/QcomPkg/**/*.inf', recursive=True)):
+              m = re.search(r'PE32\|([^|\s]+)', open(inf).read())
+              if not m: continue
+              pe = m[1]
+              asli = os.path.join(os.path.dirname(inf), pe.replace('.patched', ''))
+              n = os.path.basename(inf)[:-4]
+              patch = ' [PATCH]' if '.patched' in pe else ''
+              if os.path.exists(asli) and h(asli) in hp.values(): sama += 1; st = 'SAMA'
+              elif n in hp: st = 'BEDA'
+              else: st = 'TIDAK ADA'
+              if st != 'SAMA' or patch: print(st, n + patch)
+          print('Total sama:', sama)
+          EOF
+          python3 /tmp/b.py
