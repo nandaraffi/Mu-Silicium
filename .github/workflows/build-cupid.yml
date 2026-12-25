@@ -17,7 +17,8 @@ jobs:
           sed -i '/DisplayDxe\.inf/d' $P/Include/DXE.inc $P/Include/APRIORI.inc
           M=$P/Library/MemoryMapLib/MemoryMapLib.c
           sed -i '/"UEFI FD Reserved"/a\  {"CPU Vectors", 0xA7600000, 0x00001000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},' $M
-          grep -n "CPU Vectors" $M
+          D=QcomPkg/Drivers/ClockDxe
+          cp Binaries/ingres/$D/* Binaries/cupid/$D/
       - run: sudo apt-get update
       - run: ./setup_env.sh -p apt
       - run: pip install -r pip-requirements.txt
