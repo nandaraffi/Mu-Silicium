@@ -11,21 +11,23 @@ jobs:
         with:
           python-version: '3.12'
       - run: python3 siapkan_cupid.py
-      - name: Cek perbedaan RawFiles
+      - name: Cek pengaturan USB dan driver
         run: |
           {
-            for f in QcomChargerCfg.cfg uefipil.cfg uefiplat.cfg SecParti.cfg BDS_Menu.cfg; do
-              echo "=== DIFF $f ==="
-              diff -u -w -B Binaries/ingres/RawFiles/$f Binaries/cupid/RawFiles/$f || true
-            done
-            echo "=== KUNCI USB & DAYA (CUPID) ==="
-            grep -inE 'usb|otg|vbus|type.?c|host|role|drp|adsp|pil|charger' Binaries/cupid/RawFiles/QcomChargerCfg.cfg Binaries/cupid/RawFiles/uefipil.cfg || true
-          } > rawfiles_diff.txt
-          cat rawfiles_diff.txt
+            echo "=== DIFF SEMUA RAWFILES ==="
+            diff -rq Binaries/ingres/RawFiles Binaries/cupid/RawFiles || true
+            echo "=== DAFTAR DRIVER USB DAN DAYA (INGRES) ==="
+            find Binaries/ingres/QcomPkg/Drivers -maxdepth 3 \( -iname '*usb*' -o -iname '*xhci*' -o -iname '*pmic*' -o -iname '*charger*' \) | sort || true
+            echo "=== PENGATURAN USB DAN LOGO ==="
+            grep -rniE 'usb|xhci|vbus|otg|host|pwrctrl|logo|simplefb|bootgraphics' Platforms/Xiaomi/cupidPkg Silicon/Qualcomm/WaipioPkg --include='*.dsc' --include='*.inc' --include='*.fdf' --include='*.c' --include='*.h' | head -n 120 || true
+            echo "=== EXTRA FDF INC ==="
+            find Silicon Platforms -name 'Extra.fdf.inc' -exec head -n 100 {} + 2>/dev/null || true
+          } > cek_usb.txt
+          cat cek_usb.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: rawfiles-diff
-          path: rawfiles_diff.txt
+          name: cek-usb
+          path: cek_usb.txt
       - run: |
           P=Platforms/Xiaomi/cupidPkg
           sed -i 's/\(USE_CUSTOM_DISPLAY_DRIVER *= *\)1/\10/' $P/cupid.dsc
@@ -33,7 +35,7 @@ jobs:
           sed -i '/UsbfnDwc3Dxe\.inf/d; /UsbDeviceDxe\.inf/d; /UsbMsdDxe\.inf/d' $P/Include/DXE.inc $P/Include/APRIORI.inc
           M=$P/Library/MemoryMapLib/MemoryMapLib.c
           sed -i '/"UEFI FD Reserved"/a\  {"CPU Vectors", 0xA7600000, 0x00001000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},' $M
-          for D in ClockDxe UsbConfigDxe UsbInitDxe UsbPwrCtrlDxe XhciPciEmulationDxe XhciDxe; do
+          for D in ClockDxe PmicGlinkDxe QcomChargerDxe ChargerExDxe UsbConfigDxe UsbInitDxe UsbPwrCtrlDxe XhciPciEmulationDxe XhciDxe; do
             cp -rf Binaries/ingres/QcomPkg/Drivers/$D/* Binaries/cupid/QcomPkg/Drivers/$D/
           done
       - run: sudo apt-get update
