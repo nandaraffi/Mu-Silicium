@@ -1,0 +1,19 @@
+name: Rapikan cupid
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  rapikan:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          P=Platforms/Xiaomi/cupidPkg
+          sed -i "s/'ingres'/'cupid'/g; s/\"ingres\"/\"cupid\"/g" $P/DeviceBuild.py
+          sed -i 's/"ingres"/"cupid"/g; s/Poco_F4_GT_ingres/Xiaomi_12_cupid/g' $P/cupid.dsc
+          cp Resources/Configs/ingres.toml Resources/Configs/cupid.toml
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add $P Resources/Configs/cupid.toml
+          git commit -m "cupid: rapikan nama"
+          git push
