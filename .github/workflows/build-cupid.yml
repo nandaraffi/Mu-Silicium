@@ -11,6 +11,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: python3 siapkan_cupid.py
+      - run: sudo apt-get update
       - run: ./setup_env.sh -p apt
       - run: pip install -r pip-requirements.txt
       - run: python3 build_uefi.py -d cupid
