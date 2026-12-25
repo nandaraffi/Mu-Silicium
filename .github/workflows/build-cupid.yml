@@ -15,6 +15,7 @@ jobs:
           P=Platforms/Xiaomi/cupidPkg
           sed -i 's/\(USE_CUSTOM_DISPLAY_DRIVER *= *\)1/\10/' $P/cupid.dsc
           sed -i '/DisplayDxe\.inf/d' $P/Include/DXE.inc $P/Include/APRIORI.inc
+          sed -i '/UsbfnDwc3Dxe\.inf/d; /UsbDeviceDxe\.inf/d; /UsbMsdDxe\.inf/d' $P/Include/DXE.inc $P/Include/APRIORI.inc
           M=$P/Library/MemoryMapLib/MemoryMapLib.c
           sed -i '/"UEFI FD Reserved"/a\  {"CPU Vectors", 0xA7600000, 0x00001000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},' $M
           D=QcomPkg/Drivers/ClockDxe
