@@ -1,0 +1,22 @@
+name: Build cupid
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 siapkan_cupid.py
+      - run: ./setup_env.sh -p apt
+      - run: pip install -r pip-requirements.txt
+      - run: python3 build_uefi.py -d cupid
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uefi-cupid
+          path: |
+            *.img
+            Build/**/*.img
