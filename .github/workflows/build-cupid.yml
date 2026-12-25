@@ -11,6 +11,12 @@ jobs:
         with:
           python-version: '3.12'
       - run: python3 siapkan_cupid.py
+      - name: Pakai SimpleFb
+        run: |
+          P=Platforms/Xiaomi/cupidPkg
+          sed -i 's/\(USE_CUSTOM_DISPLAY_DRIVER *= *\)1/\10/' $P/cupid.dsc
+          sed -i '/DisplayDxe\.inf/d' $P/Include/DXE.inc $P/Include/APRIORI.inc
+          grep -n USE_CUSTOM $P/cupid.dsc
       - run: sudo apt-get update
       - run: ./setup_env.sh -p apt
       - run: pip install -r pip-requirements.txt
