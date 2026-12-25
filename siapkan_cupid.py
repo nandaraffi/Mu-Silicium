@@ -4,6 +4,14 @@ shutil.rmtree('/tmp/c', ignore_errors=True)
 zipfile.ZipFile('cupid_bin.zip').extractall('/tmp/c')
 shutil.copytree('Binaries/ingres', 'Binaries/cupid', dirs_exist_ok=True)
 
+PETA = {
+    'GLinkDxe': 'GlinkDxe',
+    'I2CDxe': 'I2C',
+    'SPMIDxe': 'SPMI',
+    'TLMMDxe': 'DALTLMM',
+    'XhciPciEmulationDxe': 'XhciPciEmulation',
+}
+
 def baca(p):
     with open(p, 'rb') as f:
         return f.read()
@@ -44,7 +52,10 @@ for inf in sorted(glob.glob('Binaries/cupid/QcomPkg/**/*.inf', recursive=True)):
     folder = os.path.dirname(inf)
     nama = os.path.basename(inf)[:-4]
     hp = None
-    for n in (nama, re.sub(r'(La|LA)$', '', nama)):
+    kandidat = [nama, re.sub(r'(La|LA)$', '', nama)]
+    if nama in PETA:
+        kandidat.insert(0, PETA[nama])
+    for n in kandidat:
         if os.path.exists(f'/tmp/c/Drivers/{n}/{n}.efi'):
             hp = f'/tmp/c/Drivers/{n}/{n}'
             break
