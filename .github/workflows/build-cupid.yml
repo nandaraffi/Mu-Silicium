@@ -11,6 +11,21 @@ jobs:
         with:
           python-version: '3.12'
       - run: python3 siapkan_cupid.py
+      - name: Cek perbedaan RawFiles
+        run: |
+          {
+            for f in QcomChargerCfg.cfg uefipil.cfg uefiplat.cfg SecParti.cfg BDS_Menu.cfg; do
+              echo "=== DIFF $f ==="
+              diff -u -w -B Binaries/ingres/RawFiles/$f Binaries/cupid/RawFiles/$f || true
+            done
+            echo "=== KUNCI USB & DAYA (CUPID) ==="
+            grep -inE 'usb|otg|vbus|type.?c|host|role|drp|adsp|pil|charger' Binaries/cupid/RawFiles/QcomChargerCfg.cfg Binaries/cupid/RawFiles/uefipil.cfg || true
+          } > rawfiles_diff.txt
+          cat rawfiles_diff.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rawfiles-diff
+          path: rawfiles_diff.txt
       - run: |
           P=Platforms/Xiaomi/cupidPkg
           sed -i 's/\(USE_CUSTOM_DISPLAY_DRIVER *= *\)1/\10/' $P/cupid.dsc
