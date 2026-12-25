@@ -11,195 +11,170 @@ jobs:
         with:
           python-version: '3.12'
       - run: python3 siapkan_cupid.py
-      - name: Siapkan llvm-objdump (opsional)
-        run: |
-          if ! command -v llvm-objdump >/dev/null 2>&1 && ! ls /usr/bin/llvm-objdump* >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y llvm || true
-          fi
-      - name: Diagnosa USB, DEPEX, dan Logo
+      - run: |
+          P=Platforms/Xiaomi/cupidPkg
+          sed -i 's/\(USE_CUSTOM_DISPLAY_DRIVER *= *\)1/\10/' $P/cupid.dsc
+          sed -i '/DisplayDxe\.inf/d' $P/Include/DXE.inc $P/Include/APRIORI.inc
+          sed -i '/UsbfnDwc3Dxe\.inf/d; /UsbDeviceDxe\.inf/d; /UsbMsdDxe\.inf/d' $P/Include/DXE.inc $P/Include/APRIORI.inc
+          M=$P/Library/MemoryMapLib/MemoryMapLib.c
+          sed -i '/"UEFI FD Reserved"/a\  {"CPU Vectors", 0xA7600000, 0x00001000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},' $M
+          D=QcomPkg/Drivers/ClockDxe
+          cp -rf Binaries/ingres/$D/* Binaries/cupid/$D/
+      - name: Pasang diagnosa layar USB dan simpan cek_usb4.txt
         shell: python
         run: |
-          import glob, os, re, shutil, struct, subprocess, uuid
+          import glob, os, re
 
-          def find_objdump():
-              c = shutil.which('llvm-objdump')
-              if c:
-                  return c
-              hits = sorted(glob.glob('/usr/bin/llvm-objdump*'))
-              return hits[0] if hits else None
+          base_protos = [
+              ('PciIo',        '4cf5b200-68b8-4ca5-9eec-b23e3f50029a'),
+              ('Usb2Hc',       '3e745226-9818-45b6-a2ac-d7cd0e8ba2bc'),
+              ('UsbIo',        '2b2f68d6-0cd2-44cf-8e8b-bba20b1b5b75'),
+              ('BlockIo',      '964e5b21-6459-11d2-8e39-00a0c969723b'),
+              ('UsbInitDepex', 'e722b03f-b250-42ce-8ebd-5bd51812d037'),
+          ]
+          seen = {u for _, u in base_protos}
+          extra = []
 
-          def off_to_va(d, off):
-              pe = struct.unpack_from('<I', d, 0x3c)[0]
-              nsec = struct.unpack_from('<H', d, pe + 6)[0]
-              optsz = struct.unpack_from('<H', d, pe + 20)[0]
-              ib = struct.unpack_from('<Q', d, pe + 48)[0]
-              sh = pe + 24 + optsz
-              for i in range(nsec):
-                  vsz, sva, rsz, rptr = struct.unpack_from('<IIII', d, sh + i * 40 + 8)
-                  if rptr <= off < rptr + rsz:
-                      return ib + sva + (off - rptr)
-              return off
+          c_re = re.compile(
+              r'([A-Za-z0-9_]+)\s*=\s*\{\s*0x([0-9a-fA-F]+)\s*,\s*0x([0-9a-fA-F]+)\s*,\s*0x([0-9a-fA-F]+)\s*,\s*'
+              r'\{\s*0x([0-9a-fA-F]+)\s*,\s*0x([0-9a-fA-F]+)\s*,\s*0x([0-9a-fA-F]+)\s*,\s*0x([0-9a-fA-F]+)\s*,\s*'
+              r'0x([0-9a-fA-F]+)\s*,\s*0x([0-9a-fA-F]+)\s*,\s*0x([0-9a-fA-F]+)\s*,\s*0x([0-9a-fA-F]+)\s*\}\s*\}'
+          )
+          key_re = re.compile(r'(usb|xhci|pmic|charg|usbpwr|typec|glink).*protocolguid$', re.I)
 
-          def va_to_off(d, va):
-              pe = struct.unpack_from('<I', d, 0x3c)[0]
-              nsec = struct.unpack_from('<H', d, pe + 6)[0]
-              optsz = struct.unpack_from('<H', d, pe + 20)[0]
-              ib = struct.unpack_from('<Q', d, pe + 48)[0]
-              rva = va - ib if va >= ib else va
-              sh = pe + 24 + optsz
-              for i in range(nsec):
-                  vsz, sva, rsz, rptr = struct.unpack_from('<IIII', d, sh + i * 40 + 8)
-                  if sva <= rva < sva + max(vsz, rsz):
-                      return rptr + (rva - sva)
-              return None
-
-          def read_cstr(d, off, maxlen=160):
-              if off is None or off < 0 or off >= len(d):
-                  return '<INVALID>'
-              chunk = d[off:off + maxlen]
-              end = chunk.find(b'\x00')
-              if end != -1:
-                  chunk = chunk[:end]
-              return repr(chunk)
-
-          def disasm(obj, path, start_off, end_off):
-              d = open(path, 'rb').read()
-              sva = off_to_va(d, start_off)
-              eva = off_to_va(d, end_off)
-              if not obj:
-                  return f'  (objdump tidak tersedia, VA 0x{sva:x}..0x{eva:x})\n'
-              r = subprocess.run(
-                  [obj, '-d', f'--start-address=0x{sva:x}', f'--stop-address=0x{eva:x}', path],
-                  capture_output=True, text=True
-              )
-              return (r.stdout or r.stderr)[:3500] + '\n'
-
-          def build_guid_map():
-              gmap = {}
-              c_re = re.compile(
-                  r'([A-Za-z0-9_]+)\s*=\s*\{\s*0x([0-9a-fA-F]+)\s*,\s*0x([0-9a-fA-F]+)\s*,\s*0x([0-9a-fA-F]+)\s*,\s*'
-                  r'\{\s*0x([0-9a-fA-F]+)\s*,\s*0x([0-9a-fA-F]+)\s*,\s*0x([0-9a-fA-F]+)\s*,\s*0x([0-9a-fA-F]+)\s*,\s*'
-                  r'0x([0-9a-fA-F]+)\s*,\s*0x([0-9a-fA-F]+)\s*,\s*0x([0-9a-fA-F]+)\s*,\s*0x([0-9a-fA-F]+)\s*\}\s*\}'
-              )
-              for root in ('Silicon', 'Platforms', 'Mu_Basecore', 'Common'):
-                  if not os.path.isdir(root):
-                      continue
-                  for p in glob.glob(f'{root}/**/*.dec', recursive=True):
-                      txt = open(p, encoding='utf-8', errors='ignore').read()
-                      for m in c_re.finditer(txt):
-                          name = m.group(1)
-                          g = m.groups()[1:]
-                          uid = f'{int(g[0],16):08x}-{int(g[1],16):04x}-{int(g[2],16):04x}-{int(g[3],16):02x}{int(g[4],16):02x}-' + ''.join(f'{int(x,16):02x}' for x in g[5:])
-                          gmap.setdefault(uid, name)
-              for p in glob.glob('Binaries/ingres/QcomPkg/Drivers/*/*.inf'):
+          for root in ('Silicon', 'Platforms', 'Mu_Basecore', 'Common'):
+              if not os.path.isdir(root):
+                  continue
+              for p in sorted(glob.glob(f'{root}/**/*.dec', recursive=True)):
                   txt = open(p, encoding='utf-8', errors='ignore').read()
-                  bm = re.search(r'BASE_NAME\s*=\s*(\S+)', txt)
-                  gm = re.search(r'FILE_GUID\s*=\s*([0-9a-fA-F-]{36})', txt)
-                  if bm and gm:
-                      gmap.setdefault(gm.group(1).lower(), 'DRV:' + bm.group(1))
-              return gmap
+                  for m in c_re.finditer(txt):
+                      name = m.group(1)
+                      if not key_re.search(name):
+                          continue
+                      g = m.groups()[1:]
+                      uid = (
+                          f'{int(g[0],16):08x}-{int(g[1],16):04x}-{int(g[2],16):04x}-'
+                          f'{int(g[3],16):02x}{int(g[4],16):02x}-'
+                          + ''.join(f'{int(x,16):02x}' for x in g[5:])
+                      )
+                      if uid not in seen:
+                          seen.add(uid)
+                          short = re.sub(r'^g', '', name)
+                          short = re.sub(r'ProtocolGuid$', '', short)[:22]
+                          extra.append((short, uid))
 
-          def decode_depex(path, gmap):
-              ops = {0: 'BEFORE', 1: 'AFTER', 2: 'PUSH', 3: 'AND', 4: 'OR', 5: 'NOT', 6: 'TRUE', 7: 'FALSE', 8: 'END', 9: 'SOR'}
-              b = open(path, 'rb').read()
-              i = 0
-              res = []
-              while i < len(b):
-                  op = b[i]
-                  i += 1
-                  name = ops.get(op, f'OP_{op:02X}')
-                  if op in (0, 1, 2) and i + 16 <= len(b):
-                      uid = str(uuid.UUID(bytes_le=b[i:i+16])).lower()
-                      i += 16
-                      res.append(f'{name} {gmap.get(uid, uid)}')
-                  else:
-                      res.append(name)
-              return ' | '.join(res)
+          protos = base_protos + extra[:12]
 
-          obj = find_objdump()
-          gmap = build_guid_map()
+          def fmt_guid(uid):
+              p1, p2, p3, p4, p5 = uid.split('-')
+              bs = [p4[0:2], p4[2:4]] + [p5[i:i+2] for i in range(0, 12, 2)]
+              bs_c = ', '.join(f'0x{b}' for b in bs)
+              return f'{{ 0x{p1}, 0x{p2}, 0x{p3}, {{ {bs_c} }} }}'
 
-          with open('cek_usb3.txt', 'w', encoding='utf-8') as out:
-              def w(s=''):
-                  out.write(s + '\n')
+          entries = '\n'.join(f'  {{ "{n}", {fmt_guid(u)} }},' for n, u in protos)
 
-              w(f'=== OBJDUMP: {obj} ===')
+          helper = (
+              '\ntypedef struct {\n'
+              '  CONST CHAR8 *Name;\n'
+              '  EFI_GUID     Guid;\n'
+              '} DIAG_PROTO_ENTRY;\n\n'
+              'STATIC DIAG_PROTO_ENTRY mDiagProtos[] = {\n'
+              f'{entries}\n'
+              '};\n\n'
+              'STATIC\n'
+              'VOID\n'
+              'UsbDiagPrint (\n'
+              '  IN CONST CHAR8 *Tag\n'
+              '  )\n'
+              '{\n'
+              '  UINTN       Idx;\n'
+              '  UINTN       Count;\n'
+              '  EFI_HANDLE *Handles;\n'
+              '  EFI_STATUS  Status;\n\n'
+              '  DEBUG ((EFI_D_ERROR, "\\n[DIAG:%a] Check %u protos:\\n", Tag, (UINT32)ARRAY_SIZE (mDiagProtos)));\n'
+              '  for (Idx = 0; Idx < ARRAY_SIZE (mDiagProtos); Idx++) {\n'
+              '    Count   = 0;\n'
+              '    Handles = NULL;\n'
+              '    Status  = gBS->LocateHandleBuffer (ByProtocol, &mDiagProtos[Idx].Guid, NULL, &Count, &Handles);\n'
+              '    if (!EFI_ERROR (Status)) {\n'
+              '      DEBUG ((EFI_D_ERROR, "  OK   %a (n=%u)\\n", mDiagProtos[Idx].Name, (UINT32)Count));\n'
+              '      if (Handles != NULL) {\n'
+              '        gBS->FreePool (Handles);\n'
+              '      }\n'
+              '    } else {\n'
+              '      DEBUG ((EFI_D_ERROR, "  MISS %a (%r)\\n", mDiagProtos[Idx].Name, Status));\n'
+              '    }\n'
+              '  }\n'
+              '}\n'
+          )
 
-              w('=== 1. STRINGS PATCH USBCONFIGDXE (VA 0xDF63, 0xFB63) ===')
-              uc = open('Binaries/ingres/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.efi', 'rb').read()
-              for va in (0xDF63, 0xFB63):
-                  off = va_to_off(uc, va)
-                  w(f'VA 0x{va:X} -> file_off={off} -> {read_cstr(uc, off)}')
-              w('--- UsbConfigDxe disasm 0x5060..0x5180 ---')
-              w(disasm(obj, 'Binaries/ingres/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.efi', 0x5060, 0x5180))
+          pbm = 'Silicon/Qualcomm/QcomPkg/Library/PlatformBootManagerLib/PlatformBootManager.c'
+          src = open(pbm, encoding='utf-8').read().replace('\r\n', '\n')
 
-              w('=== 2. PMICDXELA DIFF (STRINGS & DISASM) ===')
-              for side in ('ingres', 'cupid'):
-                  p = f'Binaries/{side}/QcomPkg/Drivers/PmicDxe/PmicDxeLa.patched.efi'
-                  d = open(p, 'rb').read()
-                  w(f'--- {side} strings 0x281B0..0x28260 ---')
-                  w(repr(d[0x281B0:0x28260]))
-                  w(f'--- {side} disasm 0x13220..0x13320 ---')
-                  w(disasm(obj, p, 0x13220, 0x13320))
+          inc = '#include <Protocol/EFIScm.h>\n'
+          assert inc in src, 'Include EFIScm.h tidak ditemukan'
+          src = src.replace(inc, inc + helper, 1)
 
-              w('=== 3. CLOCKDXE DIFF (INGRES vs CUPID 0xBFE0..0xC020) ===')
-              for side in ('ingres', 'cupid'):
-                  p = f'Binaries/{side}/QcomPkg/Drivers/ClockDxe/ClockDxe.patch.efi'
-                  w(f'--- {side} ClockDxe.patch.efi ---')
-                  w(disasm(obj, p, 0xBFE0, 0xC020))
+          after_old = '  // Init SD Card\n  gBS->SignalEvent (InitEvent);\n  gBS->CloseEvent  (InitEvent);\n\n  return NULL;'
+          after_new = (
+              '  // Init SD Card\n'
+              '  gBS->SignalEvent (InitEvent);\n'
+              '  gBS->CloseEvent  (InitEvent);\n\n'
+              '  UsbDiagPrint ("AFTER_CON");\n'
+              '  DEBUG ((EFI_D_ERROR, "=== [FOTO 2] AFTER CON (15s) ===\\n"));\n'
+              '  gBS->Stall (15000000);\n\n'
+              '  return NULL;'
+          )
+          assert after_old in src, 'Blok AfterConsole tidak ditemukan'
+          src = src.replace(after_old, after_new, 1)
 
-              w('=== 4. DECODED DEPEX DRIVER USB & DAYA ===')
-              for dname in (
-                  'PmicDxe', 'PmicGlinkDxe', 'QcomChargerDxe', 'ChargerExDxe',
-                  'UsbPwrCtrlDxe', 'UsbfnDwc3Dxe', 'XhciPciEmulationDxe',
-                  'UsbMsdDxe', 'UsbDeviceDxe', 'UsbConfigDxe', 'UsbInitDxe'
+          bds_old = '  // Protect Shared RFS Area\n  ProtectRfsSharedArea ();\n\n  // Register EBS Callback\n  RegisterEBSCallback ();'
+          bds_new = (
+              '  DEBUG ((EFI_D_ERROR, "\\n=== [FOTO 1] RAW LOG (12s) ===\\n"));\n'
+              '  gBS->Stall (12000000);\n'
+              '  UsbDiagPrint ("BDS_ENTRY");\n'
+              '  gBS->Stall (12000000);\n\n'
+              '  // Protect Shared RFS Area\n'
+              '  ProtectRfsSharedArea ();\n\n'
+              '  // Register EBS Callback\n'
+              '  RegisterEBSCallback ();'
+          )
+          assert bds_old in src, 'Blok BdsEntry tidak ditemukan'
+          src = src.replace(bds_old, bds_new, 1)
+
+          open(pbm, 'w', encoding='utf-8').write(src)
+
+          with open('cek_usb4.txt', 'w', encoding='utf-8') as out:
+              out.write('=== PROTOKOL YANG DICEK ===\n')
+              for n, u in protos:
+                  out.write(f'{n}: {u}\n')
+              out.write('\n=== PROTOKOL TAMBAHAN LAIN (TIDAK MASUK 12) ===\n')
+              for n, u in extra[12:]:
+                  out.write(f'{n}: {u}\n')
+              out.write('\n=== PLATFORMBOOTMANAGER.C (PATCHED) ===\n')
+              out.write(src + '\n')
+              for pat in (
+                  'Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/*',
+                  'Silicon/Silicium/SiliciumPkg/Library/MsBootPolicyLib/*',
+                  'Silicon/Silicium/SiliciumPkg/Library/MsBootOptionsLib/*',
+                  'Binaries/cupid/RawFiles/uefiplat.cfg',
               ):
-                  for dp in sorted(glob.glob(f'Binaries/ingres/QcomPkg/Drivers/{dname}/*.depex')):
-                      w(f'{os.path.basename(dp)}: {decode_depex(dp, gmap)}')
-
-              w('=== 5. STRINGS USBINIT / QCOMCHARGER / CHARGEREX / XHCIPCI / PMIC ===')
-              pat = re.compile(r'usb|host|otg|vbus|role|drp|type.?c|mode|boot|projid|hwid|adsp|fail|error|pwr|charger|attempt|port|vconn|start', re.I)
-              for label, path in (
-                  ('USBINIT', 'Binaries/ingres/QcomPkg/Drivers/UsbInitDxe/UsbInitDxe.efi'),
-                  ('QCOMCHARGER', 'Binaries/ingres/QcomPkg/Drivers/QcomChargerDxe/QcomChargerDxeLA.efi'),
-                  ('CHARGEREX', 'Binaries/ingres/QcomPkg/Drivers/ChargerExDxe/ChargerExDxe.efi'),
-                  ('XHCIPCI', 'Binaries/ingres/QcomPkg/Drivers/XhciPciEmulationDxe/XhciPciEmulationDxe.efi'),
-                  ('PMICGLINK', 'Binaries/ingres/QcomPkg/Drivers/PmicGlinkDxe/PmicGlinkDxe.efi'),
-                  ('PMICDXE', 'Binaries/ingres/QcomPkg/Drivers/PmicDxe/PmicDxeLa.patched.efi'),
-              ):
-                  w(f'--- {label} ---')
-                  if os.path.exists(path):
-                      data = open(path, 'rb').read()
-                      raw = [m.decode('ascii', 'ignore') for m in re.findall(rb'[ -~]{5,}', data)]
-                      raw += [m.decode('utf-16le', 'ignore') for m in re.findall(rb'(?:[ -~]\x00){5,}', data)]
-                      hits = [x for x in dict.fromkeys(raw) if pat.search(x) and not x.startswith(('ASSERT', 'InternalSafe', '(Dest', '(Copy', '(Source', '(Length', '(UINTN)'))]
-                      for x in hits[:60]:
-                          w('  ' + x)
-
-              w('=== 6. RAWFILES LIST & USB/PMIC MENU CFG ===')
-              if os.path.isdir('Binaries/cupid/RawFiles'):
-                  w(', '.join(sorted(os.listdir('Binaries/cupid/RawFiles'))))
-              for cfg in ('Usb_Menu.cfg', 'Pmic_Menu.cfg'):
-                  cp = f'Binaries/cupid/RawFiles/{cfg}'
-                  if os.path.exists(cp):
-                      w(f'--- {cfg} ---')
-                      w(open(cp, encoding='utf-8', errors='ignore').read()[:3000])
-
-              w('=== 7. PLATFORMBOOTMANAGERLIB & CUPID.FDF & LOGO ===')
-              for p in sorted(glob.glob('Silicon/Qualcomm/QcomPkg/Library/PlatformBootManagerLib/*')):
-                  if os.path.isfile(p):
-                      w(f'--- {p} ---')
-                      w(open(p, encoding='utf-8', errors='ignore').read()[:4000])
-              if os.path.exists('Platforms/Xiaomi/cupidPkg/cupid.fdf'):
-                  w('--- Platforms/Xiaomi/cupidPkg/cupid.fdf ---')
-                  w(open('Platforms/Xiaomi/cupidPkg/cupid.fdf', encoding='utf-8', errors='ignore').read()[:4000])
-              for p in sorted(glob.glob('Silicon/Silicium/SiliciumPkg/**/*.dsc.inc', recursive=True) + glob.glob('Silicon/Qualcomm/QcomPkg/**/*.dsc.inc', recursive=True)):
-                  txt = open(p, encoding='utf-8', errors='ignore').read()
-                  lines = [f'{i}: {ln}' for i, ln in enumerate(txt.splitlines(), 1) if re.search(r'debug|serial|logo|simplefb|shell|boot|usb', ln, re.I)]
-                  if lines:
-                      w(f'--- {p} (filtered) ---')
-                      w('\n'.join(lines[:60]))
+                  for f in sorted(glob.glob(pat)):
+                      if os.path.isfile(f):
+                          out.write(f'\n=== {f} ===\n')
+                          out.write(open(f, encoding='utf-8', errors='ignore').read()[:5000] + '\n')
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cek-usb4
+          path: cek_usb4.txt
+      - run: sudo apt-get update
+      - run: ./setup_env.sh -p apt
+      - run: pip install -r pip-requirements.txt
+      - run: python3 build_uefi.py -d cupid -r DEBUG
       - uses: actions/upload-artifact@v4
         with:
-          name: cek-usb3
-          path: cek_usb3.txt
+          name: uefi-cupid-debug
+          path: |
+            *.img
+            Build/**/*.img
