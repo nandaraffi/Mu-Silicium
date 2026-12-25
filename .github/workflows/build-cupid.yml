@@ -11,23 +11,72 @@ jobs:
         with:
           python-version: '3.12'
       - run: python3 siapkan_cupid.py
-      - name: Cek pengaturan USB dan driver
+      - name: Cek detail driver USB dan patch
         run: |
           {
-            echo "=== DIFF SEMUA RAWFILES ==="
-            diff -rq Binaries/ingres/RawFiles Binaries/cupid/RawFiles || true
-            echo "=== DAFTAR DRIVER USB DAN DAYA (INGRES) ==="
-            find Binaries/ingres/QcomPkg/Drivers -maxdepth 3 \( -iname '*usb*' -o -iname '*xhci*' -o -iname '*pmic*' -o -iname '*charger*' \) | sort || true
-            echo "=== PENGATURAN USB DAN LOGO ==="
-            grep -rniE 'usb|xhci|vbus|otg|host|pwrctrl|logo|simplefb|bootgraphics' Platforms/Xiaomi/cupidPkg Silicon/Qualcomm/WaipioPkg --include='*.dsc' --include='*.inc' --include='*.fdf' --include='*.c' --include='*.h' | head -n 120 || true
-            echo "=== EXTRA FDF INC ==="
-            find Silicon Platforms -name 'Extra.fdf.inc' -exec head -n 100 {} + 2>/dev/null || true
-          } > cek_usb.txt
-          cat cek_usb.txt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: cek-usb
-          path: cek_usb.txt
+            echo "=== SEMUA FILE PATCHED (INGRES) ==="
+            find Binaries/ingres -iname '*.patched*' | sort || true
+            echo "=== FILE INF USB, DAYA, CLOCK ==="
+            for f in \
+              Binaries/ingres/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.inf \
+              Binaries/ingres/QcomPkg/Drivers/UsbInitDxe/UsbInitDxe.inf \
+              Binaries/ingres/QcomPkg/Drivers/UsbPwrCtrlDxe/UsbPwrCtrlDxe.inf \
+              Binaries/ingres/QcomPkg/Drivers/XhciPciEmulationDxe/XhciPciEmulationDxe.inf \
+              Binaries/ingres/QcomPkg/Drivers/XhciDxe/XhciDxe.inf \
+              Binaries/ingres/QcomPkg/Drivers/PmicDxe/PmicDxeLa.inf \
+              Binaries/ingres/QcomPkg/Drivers/PmicGlinkDxe/PmicGlinkDxe.inf \
+              Binaries/ingres/QcomPkg/Drivers/QcomChargerDxe/QcomChargerDxeLA.inf \
+              Binaries/ingres/QcomPkg/Drivers/ChargerExDxe/ChargerExDxe.inf \
+              Binaries/ingres/QcomPkg/Drivers/ClockDxe/ClockDxe.inf; do
+              echo "--- $f ---"
+              cat "$f" 2>/dev/null || echo "TIDAK ADA"
+            done
+            echo "=== WAIPIOPKG.DSC.INC ==="
+            find Silicon -name 'WaipioPkg.dsc.inc' -exec cat {} + 2>/dev/null || true
+            echo "=== BDS_MENU.CFG ==="
+            cat Binaries/cupid/RawFiles/BDS_Menu.cfg 2>/dev/null || true
+            echo "=== MEMORYMAP CUPID ==="
+            cat Platforms/Xiaomi/cupidPkg/Library/MemoryMapLib/MemoryMapLib.c 2>/dev/null || true
+            echo "=== REFERENSI LOGO ==="
+            grep -rn 'PcdLogoFile' Silicon/ Platforms/ 2>/dev/null || true
+          } > cek_detail_usb.txt
+      - name: Cek patch dan strings USB
+        shell: python
+        run: |
+          import glob, hashlib, os, re
+          with open('cek_detail_usb.txt', 'a', encoding='utf-8') as out:
+              def w(s=''):
+                  out.write(s + '\n')
+              def info(p):
+                  b = open(p, 'rb').read()
+                  return len(b), hashlib.sha256(b).hexdigest()[:16]
+              w('=== SHA256 & DIFF PATCHED VS ASLI ===')
+              for d in ('UsbConfigDxe', 'PmicDxe', 'DisplayDxe'):
+                  w(f'--- {d} ---')
+                  for side in ('ingres', 'cupid'):
+                      for p in sorted(glob.glob(f'Binaries/{side}/QcomPkg/Drivers/{d}/*.efi')):
+                          sz, h = info(p)
+                          w(f'{side}/{os.path.basename(p)}: {sz}B sha256={h}')
+                  for pf in sorted(glob.glob(f'Binaries/ingres/QcomPkg/Drivers/{d}/*.patched.efi')):
+                      af = pf.replace('.patched.efi', '.efi')
+                      if os.path.exists(af):
+                          a, p = open(af, 'rb').read(), open(pf, 'rb').read()
+                          diffs = [(i, a[i], p[i]) for i in range(min(len(a), len(p))) if a[i] != p[i]]
+                          w(f'DIFF {os.path.basename(af)} len {len(a)} vs {len(p)}, byte beda={len(diffs)}')
+                          for i, x, y in diffs[:40]:
+                              w(f'  0x{i:X}: {x:02X} -> {y:02X}')
+              for label, path, pat in (
+                  ('USBCONFIG', 'Binaries/ingres/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.efi', r'host|vbus|otg|role|drp|type.?c|mode|pwr|fail|error|dual|plat'),
+                  ('USBPWRCTRL', 'Binaries/ingres/QcomPkg/Drivers/UsbPwrCtrlDxe/UsbPwrCtrlDxe.efi', r'host|vbus|otg|role|drp|type.?c|usb|pwr|fail|error|sink|src|source|vconn'),
+              ):
+                  w(f'=== STRINGS {label} ===')
+                  if os.path.exists(path):
+                      data = open(path, 'rb').read()
+                      raw = [m.decode('ascii', 'ignore') for m in re.findall(rb'[ -~]{5,}', data)]
+                      raw += [m.decode('utf-16le', 'ignore') for m in re.findall(rb'(?:[ -~]\x00){5,}', data)]
+                      hits = [x for x in dict.fromkeys(raw) if re.search(pat, x, re.I)]
+                      for x in hits[:100]:
+                          w(x)
       - run: |
           P=Platforms/Xiaomi/cupidPkg
           sed -i 's/\(USE_CUSTOM_DISPLAY_DRIVER *= *\)1/\10/' $P/cupid.dsc
@@ -42,6 +91,23 @@ jobs:
       - run: ./setup_env.sh -p apt
       - run: pip install -r pip-requirements.txt
       - run: python3 build_uefi.py -d cupid -r DEBUG
+      - name: Cek hasil Build Report USB
+        if: always()
+        run: |
+          {
+            echo "=== DAFTAR FILE BUILD REPORT ==="
+            find Build -iname '*report*' -type f 2>/dev/null || true
+            echo "=== ENTRI USB/XHCI/PMIC/CHARGER DI REPORT ==="
+            for r in $(find Build -iname '*report*' -type f 2>/dev/null); do
+              echo "--- $r ---"
+              grep -inE -A 4 'UsbConfigDxe|UsbInitDxe|UsbPwrCtrlDxe|XhciPciEmulationDxe|XhciDxe|UsbBusDxe|UsbMassStorageDxe|PmicDxeLa|PmicGlinkDxe|QcomChargerDxeLA|ChargerExDxe|ClockDxe' "$r" | head -n 220 || true
+            done
+          } >> cek_detail_usb.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cek-detail-usb
+          path: cek_detail_usb.txt
       - uses: actions/upload-artifact@v4
         with:
           name: uefi-cupid-debug
