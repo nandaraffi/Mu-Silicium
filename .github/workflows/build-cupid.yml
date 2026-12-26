@@ -2,6 +2,24 @@ name: Build cupid
 
 on:
   workflow_dispatch:
+    inputs:
+      build_mode:
+        description: 'Mode build UEFI'
+        required: false
+        default: 'RELEASE'
+        type: choice
+        options:
+          - RELEASE
+          - DEBUG
+      adsp_mode:
+        description: 'Entri ADSP di [AUTO] uefipil.cfg (uji OTG ChargerFW)'
+        required: false
+        default: 'FULL_ADSP'
+        type: choice
+        options:
+          - FULL_ADSP
+          - CORE_ADSP
+          - OFF
 
 jobs:
   build:
@@ -45,9 +63,113 @@ jobs:
       - name: Siapkan driver cupid
         run: python3 siapkan_cupid.py
 
-      - name: Install Python requirements
+      - name: Terapkan patch BootManager.c dan uefipil.cfg
+        env:
+          ADSP_MODE: ${{ inputs.adsp_mode || 'FULL_ADSP' }}
         run: |
-          pip3 install --break-system-packages -r pip-requirements.txt
+          python3 - <<'EOF'
+          from pathlib import Path
+          import os, re
+
+          # 1. Patch BootManager.c (perbaikan teks "[Volume Up] Boot Manager")
+          bm_path = Path('Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c')
+          if not bm_path.is_file():
+              raise FileNotFoundError(f'{bm_path} tidak ditemukan')
+
+          bm_txt = bm_path.read_text(encoding='utf-8')
+          if 'ComboMessageW' in bm_txt:
+              print('SKIP BootManager.c (ComboMessageW sudah terpasang)')
+          else:
+              old_decl = 'STATIC CONST CHAR8 *ComboMessage = "[Volume Up] Boot Manager";'
+              new_decl = (
+                  'STATIC CONST CHAR8 *ComboMessage   = "[Volume Up] Boot Manager";\n'
+                  'STATIC CHAR16       ComboMessageW[] = L"[Volume Up] Boot Manager";'
+              )
+              if old_decl not in bm_txt:
+                  raise RuntimeError('Deklarasi ComboMessage tidak cocok di BootManager.c')
+              bm_txt = bm_txt.replace(old_decl, new_decl, 1)
+
+              new_fn = '''VOID
+          EFIAPI
+          PlatformBootManagerWaitCallback (IN UINT16 TimeoutRemain)
+          {
+            EFI_STATUS Status;
+            UINTN      Cols;
+            UINTN      Rows;
+            UINTN      TextLen;
+            UINTN      Col;
+            UINTN      Row;
+
+            // Verify Combo Message Position
+            if (XPos == 0 && YPos == 0) {
+              return;
+            }
+
+            // Get Timeout Time
+            UINT16 Timeout = PcdGet16 (PcdPlatformBootTimeOut);
+
+            // Check Remaining Timeout
+            if (TimeoutRemain == Timeout || TimeoutRemain == 0) {
+              if (gST->ConOut == NULL) {
+                return;
+              }
+
+              Status = gST->ConOut->QueryMode (gST->ConOut, gST->ConOut->Mode->Mode, &Cols, &Rows);
+              if (EFI_ERROR (Status)) {
+                return;
+              }
+
+              TextLen = AsciiStrLen (ComboMessage);
+              Col     = (Cols > TextLen) ? (Cols - TextLen) / 2 : 0;
+              Row     = (Rows > 2) ? (Rows - 2) : 0;
+
+              gST->ConOut->EnableCursor (gST->ConOut, FALSE);
+              gST->ConOut->SetCursorPosition (gST->ConOut, Col, Row);
+              gST->ConOut->SetAttribute (
+                gST->ConOut,
+                (TimeoutRemain == Timeout) ? EFI_TEXT_ATTR (EFI_WHITE, EFI_BLACK)
+                                           : EFI_TEXT_ATTR (EFI_BLACK, EFI_BLACK)
+                );
+              gST->ConOut->OutputString (gST->ConOut, ComboMessageW);
+            }
+          }'''
+
+              pattern = re.compile(
+                  r'VOID\s+EFIAPI\s+PlatformBootManagerWaitCallback\s*\(IN UINT16 TimeoutRemain\)\s*\{.*?^\}',
+                  re.DOTALL | re.MULTILINE,
+              )
+              bm_txt, count = pattern.subn(new_fn, bm_txt, count=1)
+              if count != 1:
+                  raise RuntimeError('PlatformBootManagerWaitCallback tidak ditemukan di BootManager.c')
+              bm_path.write_text(bm_txt, encoding='utf-8')
+              print('PATCH OK BootManager.c (ConOut OutputString)')
+
+          # 2. Patch Binaries/cupid/RawFiles/uefipil.cfg [AUTO]
+          adsp_mode = os.environ.get('ADSP_MODE', 'FULL_ADSP').strip()
+          pil_cfg = Path('Binaries/cupid/RawFiles/uefipil.cfg')
+          if not pil_cfg.is_file():
+              raise FileNotFoundError(f'{pil_cfg} tidak ditemukan')
+
+          pil_txt = pil_cfg.read_text(encoding='utf-8', errors='ignore')
+          m = re.search(r'(?ms)^(\[AUTO\][ \t]*\n)(.*?)(?=^\[|\Z)', pil_txt)
+          if not m:
+              raise RuntimeError('Bagian [AUTO] tidak ditemukan di uefipil.cfg')
+
+          clean_lines = [ln for ln in m.group(2).splitlines() if ln.strip() not in ('FULL_ADSP', 'CORE_ADSP')]
+          if adsp_mode in ('FULL_ADSP', 'CORE_ADSP'):
+              idx = next((i + 1 for i, ln in enumerate(clean_lines) if ln.strip() == 'ABL'), 0)
+              clean_lines.insert(idx, adsp_mode)
+
+          new_section = m.group(1) + '\n'.join(clean_lines) + '\n'
+          pil_txt = pil_txt[:m.start()] + new_section + pil_txt[m.end():]
+          pil_cfg.write_text(pil_txt, encoding='utf-8')
+
+          active_auto = [ln.strip() for ln in clean_lines if ln.strip() and not ln.strip().startswith('#')]
+          print(f'PATCH OK uefipil.cfg [AUTO] = {active_auto}')
+          EOF
+
+      - name: Install Python requirements
+        run: pip3 install --break-system-packages -r pip-requirements.txt
 
       - name: Setup environment repo
         env:
@@ -57,75 +179,62 @@ jobs:
           ./setup_env.sh -p apt
 
       - name: Build UEFI khusus cupid
+        env:
+          BUILD_MODE: ${{ inputs.build_mode || 'RELEASE' }}
         run: |
           set -euo pipefail
 
-          # Jangan panggil build_active_devices.sh agar device lain tidak ikut ter-build
-          BUILD_PY=""
-          if [ -f "Platforms/Xiaomi/cupidPkg/PlatformBuild.py" ]; then
-            BUILD_PY="Platforms/Xiaomi/cupidPkg/PlatformBuild.py"
-          elif [ -d "Platforms/Xiaomi/cupidPkg" ]; then
-            BUILD_PY=$(find Platforms/Xiaomi/cupidPkg -maxdepth 3 -type f -name "PlatformBuild.py" | head -n 1 || true)
-            if [ -z "$BUILD_PY" ]; then
-              BUILD_PY=$(find Platforms/Xiaomi/cupidPkg -maxdepth 3 -type f -name "*Build*.py" | head -n 1 || true)
+          if [ ! -f build_uefi.py ]; then
+            echo "ERROR: build_uefi.py tidak ditemukan di root repo."
+            exit 1
+          fi
+
+          touch /tmp/before_build
+          sleep 1
+
+          echo "Memulai build khusus cupid (mode=${BUILD_MODE}, model=0)..."
+          if ! python3 build_uefi.py -d cupid -r "${BUILD_MODE}" -c -m 0; then
+            echo "ERROR: build_uefi.py gagal."
+            if [ -d Build ]; then
+              find Build -maxdepth 2 -type f -iname "*.txt" | while read -r logf; do
+                echo "=== 80 baris terakhir ${logf} ==="
+                tail -n 80 "$logf"
+              done
             fi
-          fi
-
-          if [ -z "$BUILD_PY" ]; then
-            echo "ERROR: Script build khusus cupid tidak ditemukan di Platforms/Xiaomi/cupidPkg."
-            echo "=== Isi Platforms/Xiaomi/cupidPkg ==="
-            find Platforms/Xiaomi/cupidPkg -maxdepth 3 2>/dev/null || echo "(folder tidak ada)"
-            echo "=== Isi build_active_devices.sh (referensi saja, tidak dijalankan) ==="
-            [ -f build_active_devices.sh ] && cat build_active_devices.sh || true
-            exit 1
-          fi
-
-          echo "Target build khusus cupid: $BUILD_PY"
-
-          if ! command -v stuart_build >/dev/null 2>&1; then
-            echo "ERROR: stuart_build tidak ditemukan di PATH."
-            exit 1
-          fi
-
-          if ! {
-            stuart_setup -c "$BUILD_PY" && \
-            stuart_update -c "$BUILD_PY" && \
-            stuart_build -c "$BUILD_PY"
-          }; then
-            echo "ERROR: Build cupid gagal."
-            echo "=== Isi build_active_devices.sh (referensi flag/packaging) ==="
-            [ -f build_active_devices.sh ] && cat build_active_devices.sh || true
             exit 1
           fi
 
           rm -rf out_cupid
           mkdir -p out_cupid
 
-          if [ -d "Build" ]; then
+          while IFS= read -r -d '' f; do
+            cp --parents -v "$f" out_cupid/
+          done < <(find . -newer /tmp/before_build -type f \( -iname "*.img" -o -iname "*.fd" \) \
+            -not -path "./.git/*" \
+            -not -path "./out_cupid/*" \
+            -not -path "./Mu_Basecore/*" \
+            -not -path "./Common/*" \
+            -not -path "./Binaries/*" \
+            -print0)
+
+          if [ -z "$(find out_cupid -type f)" ]; then
             while IFS= read -r -d '' f; do
               cp --parents -v "$f" out_cupid/
-            done < <(find Build -type f -ipath "*cupid*" \( -iname "*.img" -o -iname "*.fd" \) -print0)
+            done < <(find Build . -maxdepth 4 -type f \( -iname "*.img" -o -iname "*.fd" \) \
+              -not -path "./.git/*" \
+              -not -path "./out_cupid/*" \
+              -not -path "./Mu_Basecore/*" \
+              -not -path "./Common/*" \
+              -not -path "./Binaries/*" \
+              -print0)
           fi
-
-          while IFS= read -r -d '' f; do
-            cp -v "$f" out_cupid/
-          done < <(find . -maxdepth 2 -type f \( -iname "*cupid*.img" -o -iname "*cupid*.fd" -o -iname "boot_cupid*" -o -iname "Mu-cupid*" \) -not -path "./.git/*" -not -path "./out_cupid/*" -print0)
 
           echo "=== Output cupid ==="
           find out_cupid -type f | sort
 
           if [ -z "$(find out_cupid -type f)" ]; then
-            echo "ERROR: Build selesai tetapi tidak ada file .img atau .fd cupid yang ditemukan."
-            echo "=== File .img/.fd di Build/ ==="
-            find Build -maxdepth 5 -type f \( -iname "*.img" -o -iname "*.fd" \) 2>/dev/null || true
-            echo "=== Isi build_active_devices.sh ==="
-            [ -f build_active_devices.sh ] && cat build_active_devices.sh || true
+            echo "ERROR: Build selesai tetapi tidak ada file .img atau .fd ditemukan."
             exit 1
-          fi
-
-          if [ -z "$(find out_cupid -type f -iname "*.img")" ]; then
-            echo "Catatan: belum ada file .img (hanya .fd). Referensi build_active_devices.sh:"
-            [ -f build_active_devices.sh ] && cat build_active_devices.sh || true
           fi
 
       - name: Upload artefak UEFI cupid
@@ -135,3 +244,11 @@ jobs:
           name: cupid-uefi
           path: out_cupid/
           if-no-files-found: error
+
+      - name: Upload log jika gagal
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cupid-build-log
+          path: Build/**/*.txt
+          if-no-files-found: ignore
