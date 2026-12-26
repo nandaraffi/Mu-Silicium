@@ -19,6 +19,8 @@ jobs:
           python-version: '3.12'
 
       - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -45,39 +47,91 @@ jobs:
 
       - name: Install Python requirements
         run: |
-          if [ -f requirements.txt ]; then
-            pip3 install --break-system-packages -r requirements.txt
-          elif [ -f pip-requirements.txt ]; then
-            pip3 install --break-system-packages -r pip-requirements.txt
-          fi
-          
-      - name: Build UEFI cupid
+          pip3 install --break-system-packages -r pip-requirements.txt
+
+      - name: Setup environment repo
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          set -e
-          if [ -f setup_env.sh ] && [ -f build_active_devices.sh ]; then
-            chmod +x setup_env.sh build_active_devices.sh
-            ./setup_env.sh -p apt
-            ./build_active_devices.sh
-          elif [ -f build_uefi.sh ]; then
-            chmod +x build_uefi.sh
-            ./build_uefi.sh -d cupid -r DEBUG
-          elif [ -f Resources/Scripts/cupid.sh ]; then
-            chmod +x Resources/Scripts/cupid.sh
-            ./Resources/Scripts/cupid.sh
-          else
-            echo "Script build tidak ditemukan. Daftar file .sh di repo:"
-            find . -maxdepth 3 -name "*.sh"
+          chmod +x setup_env.sh
+          ./setup_env.sh -p apt
+
+      - name: Build UEFI khusus cupid
+        run: |
+          set -euo pipefail
+
+          # Jangan panggil build_active_devices.sh agar device lain tidak ikut ter-build
+          BUILD_PY=""
+          if [ -f "Platforms/Xiaomi/cupidPkg/PlatformBuild.py" ]; then
+            BUILD_PY="Platforms/Xiaomi/cupidPkg/PlatformBuild.py"
+          elif [ -d "Platforms/Xiaomi/cupidPkg" ]; then
+            BUILD_PY=$(find Platforms/Xiaomi/cupidPkg -maxdepth 3 -type f -name "PlatformBuild.py" | head -n 1 || true)
+            if [ -z "$BUILD_PY" ]; then
+              BUILD_PY=$(find Platforms/Xiaomi/cupidPkg -maxdepth 3 -type f -name "*Build*.py" | head -n 1 || true)
+            fi
+          fi
+
+          if [ -z "$BUILD_PY" ]; then
+            echo "ERROR: Script build khusus cupid tidak ditemukan di Platforms/Xiaomi/cupidPkg."
+            echo "=== Isi Platforms/Xiaomi/cupidPkg ==="
+            find Platforms/Xiaomi/cupidPkg -maxdepth 3 2>/dev/null || echo "(folder tidak ada)"
+            echo "=== Isi build_active_devices.sh (referensi saja, tidak dijalankan) ==="
+            [ -f build_active_devices.sh ] && cat build_active_devices.sh || true
             exit 1
+          fi
+
+          echo "Target build khusus cupid: $BUILD_PY"
+
+          if ! command -v stuart_build >/dev/null 2>&1; then
+            echo "ERROR: stuart_build tidak ditemukan di PATH."
+            exit 1
+          fi
+
+          if ! {
+            stuart_setup -c "$BUILD_PY" && \
+            stuart_update -c "$BUILD_PY" && \
+            stuart_build -c "$BUILD_PY"
+          }; then
+            echo "ERROR: Build cupid gagal."
+            echo "=== Isi build_active_devices.sh (referensi flag/packaging) ==="
+            [ -f build_active_devices.sh ] && cat build_active_devices.sh || true
+            exit 1
+          fi
+
+          rm -rf out_cupid
+          mkdir -p out_cupid
+
+          if [ -d "Build" ]; then
+            while IFS= read -r -d '' f; do
+              cp --parents -v "$f" out_cupid/
+            done < <(find Build -type f -ipath "*cupid*" \( -iname "*.img" -o -iname "*.fd" \) -print0)
+          fi
+
+          while IFS= read -r -d '' f; do
+            cp -v "$f" out_cupid/
+          done < <(find . -maxdepth 2 -type f \( -iname "*cupid*.img" -o -iname "*cupid*.fd" -o -iname "boot_cupid*" -o -iname "Mu-cupid*" \) -not -path "./.git/*" -not -path "./out_cupid/*" -print0)
+
+          echo "=== Output cupid ==="
+          find out_cupid -type f | sort
+
+          if [ -z "$(find out_cupid -type f)" ]; then
+            echo "ERROR: Build selesai tetapi tidak ada file .img atau .fd cupid yang ditemukan."
+            echo "=== File .img/.fd di Build/ ==="
+            find Build -maxdepth 5 -type f \( -iname "*.img" -o -iname "*.fd" \) 2>/dev/null || true
+            echo "=== Isi build_active_devices.sh ==="
+            [ -f build_active_devices.sh ] && cat build_active_devices.sh || true
+            exit 1
+          fi
+
+          if [ -z "$(find out_cupid -type f -iname "*.img")" ]; then
+            echo "Catatan: belum ada file .img (hanya .fd). Referensi build_active_devices.sh:"
+            [ -f build_active_devices.sh ] && cat build_active_devices.sh || true
           fi
 
       - name: Upload artefak UEFI cupid
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: cupid-uefi-img
-          path: |
-            *.img
-            Build/**/cupid*.img
-            Build/**/*UEFI*.fd
-            Build/**/*.img
-            boot_cupid*.img
+          name: cupid-uefi
+          path: out_cupid/
+          if-no-files-found: error
