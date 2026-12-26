@@ -1,9 +1,12 @@
 name: Build cupid
-on: workflow_dispatch
+
+on:
+  workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-24.04
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -15,423 +18,62 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            uuid-dev \
+            python3-dev \
+            python3-pip \
+            python3-venv \
+            git \
+            mono-devel \
+            clang \
+            llvm \
+            lld \
+            nasm \
+            acpica-tools \
+            gcc-aarch64-linux-gnu \
+            g++-aarch64-linux-gnu \
+            curl \
+            unzip \
+            zip
+
       - name: Siapkan driver cupid
         run: python3 siapkan_cupid.py
 
-      - name: Siapkan llvm-objdump
+      - name: Install Python requirements
         run: |
-          if ! command -v llvm-objdump >/dev/null 2>&1 && ! ls /usr/bin/llvm-objdump* >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y llvm || true
+          if [ -f requirements.txt ]; then
+            pip3 install --break-system-packages -r requirements.txt
+          elif [ -f pip-requirements.txt ]; then
+            pip3 install --break-system-packages -r pip-requirements.txt
           fi
 
-      - name: Dump file penuh & audit sisa OTG/ADSP/Font
-        shell: python
+      - name: Build UEFI cupid
         run: |
-          import glob
-          import os
-          import re
-          import shutil
-          import struct
-          import subprocess
-          import traceback
+          set -e
+          if [ -f build_uefi.sh ]; then
+            chmod +x build_uefi.sh
+            ./build_uefi.sh -d cupid -r DEBUG
+          elif [ -f Resources/Scripts/cupid.sh ]; then
+            chmod +x Resources/Scripts/cupid.sh
+            ./Resources/Scripts/cupid.sh
+          else
+            echo "Script build tidak ditemukan. Daftar file .sh di repo:"
+            find . -maxdepth 3 -name "*.sh"
+            exit 1
+          fi
 
-          def find_objdump():
-              c = shutil.which('llvm-objdump')
-              if c:
-                  return c
-              hits = sorted(glob.glob('/usr/bin/llvm-objdump*'))
-              return hits[0] if hits else None
-
-          def parse_pe(d):
-              pe = struct.unpack_from('<I', d, 0x3C)[0]
-              nsec = struct.unpack_from('<H', d, pe + 6)[0]
-              optsz = struct.unpack_from('<H', d, pe + 20)[0]
-              magic = struct.unpack_from('<H', d, pe + 24)[0]
-              entry_rva = struct.unpack_from('<I', d, pe + 40)[0]
-              if magic == 0x20B:
-                  ib = struct.unpack_from('<Q', d, pe + 48)[0]
-              else:
-                  ib = struct.unpack_from('<I', d, pe + 52)[0]
-              sh = pe + 24 + optsz
-              secs = []
-              for i in range(nsec):
-                  s = sh + i * 40
-                  nm = d[s:s+8].rstrip(b'\x00').decode('ascii', 'ignore')
-                  vsz, sva, rsz, rptr = struct.unpack_from('<IIII', d, s + 8)
-                  chars = struct.unpack_from('<I', d, s + 36)[0]
-                  secs.append((nm, sva, vsz, rptr, rsz, chars))
-              return ib, ib + entry_rva, secs
-
-          def va_to_off(secs, ib, va):
-              rva = va - ib if va >= ib else va
-              for nm, sva, vsz, rptr, rsz, chars in secs:
-                  if sva <= rva < sva + max(vsz, rsz):
-                      off = rptr + (rva - sva)
-                      if 0 <= off < rptr + rsz:
-                          return off
-              return None
-
-          def off_to_va(secs, ib, off):
-              for nm, sva, vsz, rptr, rsz, chars in secs:
-                  if rptr <= off < rptr + rsz:
-                      return ib + sva + (off - rptr)
-              return None
-
-          def read_bytes(d, secs, ib, va, n):
-              off = va_to_off(secs, ib, va)
-              if off is None or off < 0 or off + n > len(d):
-                  return b''
-              return d[off:off+n]
-
-          def read_cstr(d, secs, ib, va):
-              off = va_to_off(secs, ib, va)
-              if off is None or off < 0 or off >= len(d):
-                  return None
-              end = d.find(b'\x00', off, min(len(d), off + 160))
-              if end == -1:
-                  return None
-              raw = d[off:end]
-              if 3 <= len(raw) <= 155 and all(32 <= b < 127 or b in (9, 10, 13) for b in raw):
-                  return raw.decode('ascii').replace('\n', '\\n').replace('\r', '\\r')
-              return None
-
-          def fmt_guid(b):
-              if len(b) != 16:
-                  return b.hex()
-              a, b1, c, d8 = struct.unpack_from('<IHH8s', b, 0)
-              return f'{a:08x}-{b1:04x}-{c:04x}-{d8[:2].hex()}-{d8[2:].hex()}'
-
-          def hx(v):
-              return f'0x{v:x}' if v is not None else 'None'
-
-          def disasm_range(obj, path, d, ib, secs, sva, eva, max_lines=95):
-              sva &= ~3
-              eva = (eva + 3) & ~3
-              if not obj or eva <= sva:
-                  return '  (skip)\n'
-              r = subprocess.run(
-                  [obj, '-d', f'--start-address=0x{sva:x}', f'--stop-address=0x{eva:x}', path],
-                  capture_output=True, text=True
-              )
-              lines = []
-              recent = {}
-              for ln in (r.stdout or r.stderr).splitlines():
-                  m = re.match(r'\s*([0-9a-fA-F]+):\s+(?:[0-9a-fA-F]{8}|(?:[0-9a-fA-F]{2}\s+){4})\s*(.*)', ln)
-                  if not m:
-                      continue
-                  va = int(m.group(1), 16)
-                  body = re.sub(r'\s*<[^>]+>', '', m.group(2)).strip()
-                  body = re.sub(r'\t+', ' ', body)
-                  note = ''
-                  off = va_to_off(secs, ib, va)
-                  if off is not None and off + 4 <= len(d):
-                      insn = struct.unpack_from('<I', d, off)[0]
-                      if (insn & 0x9F000000) == 0x90000000:
-                          rd = insn & 0x1F
-                          immlo = (insn >> 29) & 0x3
-                          immhi = (insn >> 5) & 0x7FFFF
-                          imm = (immhi << 2) | immlo
-                          if imm & (1 << 20):
-                              imm -= (1 << 21)
-                          recent[rd] = (va, (va & ~0xFFF) + (imm << 12))
-                      elif (insn & 0x9F000000) == 0x10000000:
-                          immlo = (insn >> 29) & 0x3
-                          immhi = (insn >> 5) & 0x7FFFF
-                          imm = (immhi << 2) | immlo
-                          if imm & (1 << 20):
-                              imm -= (1 << 21)
-                          addr = va + imm
-                          s = read_cstr(d, secs, ib, addr)
-                          if s:
-                              note = f'  // "{s}"'
-                          else:
-                              gb = read_bytes(d, secs, ib, addr, 16)
-                              if len(gb) == 16 and any(gb):
-                                  note = f'  // @0x{addr:x} ({fmt_guid(gb)})'
-                      elif (insn & 0xFFC00000) == 0x91000000:
-                          rn = (insn >> 5) & 0x1F
-                          rd = insn & 0x1F
-                          imm12 = (insn >> 10) & 0xFFF
-                          if rn in recent and va - recent[rn][0] <= 0x200:
-                              addr = recent[rn][1] + imm12
-                              s = read_cstr(d, secs, ib, addr)
-                              if s:
-                                  note = f'  // "{s}"'
-                              else:
-                                  gb = read_bytes(d, secs, ib, addr, 16)
-                                  if len(gb) == 16 and any(gb):
-                                      note = f'  // @0x{addr:x} ({fmt_guid(gb)})'
-                          recent.pop(rd, None)
-                      elif (insn & 0xFFC00000) in (0xF9400000, 0xF9000000, 0xB9400000, 0xB9000000):
-                          rn = (insn >> 5) & 0x1F
-                          rd = insn & 0x1F
-                          op = insn & 0xFFC00000
-                          scale = 8 if op in (0xF9400000, 0xF9000000) else 4
-                          imm = ((insn >> 10) & 0xFFF) * scale
-                          if rn in recent and va - recent[rn][0] <= 0x200:
-                              addr = recent[rn][1] + imm
-                              note = f'  // [0x{addr:x}]'
-                          if op in (0xF9400000, 0xB9400000):
-                              recent.pop(rd, None)
-                  lines.append(f'  {va:x}: {body}{note}')
-                  if len(lines) >= max_lines:
-                      lines.append('  ...(dipotong)')
-                      break
-              return '\n'.join(lines) + '\n'
-
-          def find_wide_refs(d, ib, secs, targets, window=0x300):
-              tset = set(targets)
-              hits = []
-              for _, sva, vsz, rptr, rsz, ch in secs:
-                  if not (ch & 0x20000000):
-                      continue
-                  pages = {}
-                  for i in range(rsz // 4):
-                      va = ib + sva + i * 4
-                      insn = struct.unpack_from('<I', d, rptr + i * 4)[0]
-                      op = insn & 0xFFC00000
-                      if (insn & 0x9F000000) == 0x90000000:
-                          rd = insn & 0x1F
-                          immlo = (insn >> 29) & 0x3
-                          immhi = (insn >> 5) & 0x7FFFF
-                          imm = (immhi << 2) | immlo
-                          if imm & (1 << 20):
-                              imm -= (1 << 21)
-                          pages[rd] = (va, (va & ~0xFFF) + (imm << 12))
-                      elif (insn & 0x9F000000) == 0x10000000:
-                          immlo = (insn >> 29) & 0x3
-                          immhi = (insn >> 5) & 0x7FFFF
-                          imm = (immhi << 2) | immlo
-                          if imm & (1 << 20):
-                              imm -= (1 << 21)
-                          addr = va + imm
-                          if addr in tset:
-                              hits.append((va, addr, 'adr'))
-                      elif op in (0x91000000, 0xF9400000, 0xF9000000, 0xB9400000, 0xB9000000, 0x39400000, 0x39000000):
-                          rn = (insn >> 5) & 0x1F
-                          rd = insn & 0x1F
-                          scale = 8 if op in (0xF9400000, 0xF9000000) else (4 if op in (0xB9400000, 0xB9000000) else 1)
-                          imm = ((insn >> 10) & 0xFFF) * scale
-                          if rn in pages and va - pages[rn][0] <= window:
-                              addr = pages[rn][1] + imm
-                              if addr in tset:
-                                  hits.append((va, addr, f'0x{op:x}'))
-                          if op in (0x91000000, 0xF9400000, 0xB9400000, 0x39400000):
-                              pages.pop(rd, None)
-              for nm, sva, vsz, rptr, rsz, ch in secs:
-                  if ch & 0x20000000:
-                      continue
-                  for off in range(rptr, rptr + rsz - 7, 8):
-                      val = struct.unpack_from('<Q', d, off)[0]
-                      if val in tset:
-                          hits.append((off_to_va(secs, ib, off), val, f'ptr:{nm}'))
-              return hits
-
-          def find_code_refs(d, ib, secs, lo, hi):
-              hits = []
-              for _, sva, vsz, rptr, rsz, ch in secs:
-                  if not (ch & 0x20000000):
-                      continue
-                  pages = {}
-                  for i in range(rsz // 4):
-                      va = ib + sva + i * 4
-                      insn = struct.unpack_from('<I', d, rptr + i * 4)[0]
-                      op6 = insn & 0xFC000000
-                      if op6 in (0x94000000, 0x14000000):
-                          imm26 = insn & 0x03FFFFFF
-                          if imm26 & (1 << 25):
-                              imm26 -= (1 << 26)
-                          tgt = va + (imm26 << 2)
-                          if lo <= tgt <= hi and not (lo <= va <= hi):
-                              hits.append((va, tgt, 'bl' if op6 == 0x94000000 else 'b'))
-                      if (insn & 0x9F000000) == 0x90000000:
-                          rd = insn & 0x1F
-                          immlo = (insn >> 29) & 0x3
-                          immhi = (insn >> 5) & 0x7FFFF
-                          imm = (immhi << 2) | immlo
-                          if imm & (1 << 20):
-                              imm -= (1 << 21)
-                          pages[rd] = (va, (va & ~0xFFF) + (imm << 12))
-                      elif (insn & 0xFFC00000) == 0x91000000:
-                          rn = (insn >> 5) & 0x1F
-                          rd = insn & 0x1F
-                          imm12 = (insn >> 10) & 0xFFF
-                          if rn in pages and va - pages[rn][0] <= 0x200:
-                              addr = pages[rn][1] + imm12
-                              if lo <= addr <= hi and not (lo <= va <= hi):
-                                  hits.append((va, addr, 'adrp+add'))
-                          pages.pop(rd, None)
-                      elif (insn & 0xFFC00000) in (0xF9400000, 0xB9400000, 0x39400000):
-                          pages.pop(insn & 0x1F, None)
-              for nm, sva, vsz, rptr, rsz, ch in secs:
-                  if ch & 0x20000000:
-                      continue
-                  for off in range(rptr, rptr + rsz - 7, 8):
-                      val = struct.unpack_from('<Q', d, off)[0]
-                      if lo <= val <= hi:
-                          hits.append((off_to_va(secs, ib, off), val, f'ptr:{nm}'))
-              return hits
-
-          def find_cstr_starts(d, ib, secs, needle, ci=True):
-              hay = d.lower() if ci else d
-              b = (needle.lower() if ci else needle).encode('ascii')
-              out = []
-              seen = set()
-              pos = 0
-              while True:
-                  idx = hay.find(b, pos)
-                  if idx == -1:
-                      break
-                  s = idx
-                  while s > 0 and d[s - 1] != 0 and idx - s < 240:
-                      s -= 1
-                  end = d.find(b'\x00', idx, min(len(d), idx + 180))
-                  if end == -1:
-                      end = min(len(d), idx + len(b))
-                  if s not in seen and all(32 <= x < 127 or x in (9, 10, 13) for x in d[s:end]):
-                      seen.add(s)
-                      va = off_to_va(secs, ib, s)
-                      if va is not None:
-                          txt = d[s:end].decode('ascii', 'ignore').replace('\n', '\\n').replace('\r', '\\r')
-                          out.append((va, txt))
-                  pos = idx + 1
-              return out
-
-          obj = find_objdump()
-
-          with open('cek_sisa_otg.txt', 'w', encoding='utf-8') as out:
-              def w(s=''):
-                  out.write(s + '\n')
-
-              def dump_file(p):
-                  if not os.path.isfile(p):
-                      w(f'-- {p} (TIDAK DITEMUKAN) --')
-                      return
-                  lines = open(p, encoding='utf-8', errors='ignore').read().splitlines()
-                  w(f'-- {p} ({len(lines)} baris) --')
-                  for i, ln in enumerate(lines, 1):
-                      w(f'  {i:3d}: {ln}')
-
-              def section(title, fn):
-                  w(f'\n=== {title} ===')
-                  try:
-                      fn()
-                  except Exception:
-                      w('ERROR:\n' + traceback.format_exc())
-
-              def s1():
-                  dump_file('siapkan_cupid.py')
-                  dump_file('Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c')
-              section('1. siapkan_cupid.py & BootManager.c PENUH', s1)
-
-              def s2():
-                  dump_file('Platforms/Xiaomi/cupidPkg/Library/MemoryMapLib/MemoryMapLib.c')
-                  dump_file('Platforms/Xiaomi/cupidPkg/Library/ConfigurationMapLib/ConfigurationMapLib.c')
-              section('2. MemoryMapLib.c & ConfigurationMapLib.c PENUH', s2)
-
-              def s3():
-                  up_c = 'Mu_Basecore/MdePkg/Library/UefiLib/UefiLibPrint.c'
-                  w(f'-- InternalPrintGraphic PENUH di {up_c} --')
-                  if os.path.isfile(up_c):
-                      lines = open(up_c, encoding='utf-8', errors='ignore').read().splitlines()
-                      for i, ln in enumerate(lines, 1):
-                          if re.match(r'^InternalPrintGraphic\s*\(', ln):
-                              for j in range(max(0, i - 3), min(len(lines), i + 280)):
-                                  w(f'  {j+1:4d}: {lines[j]}')
-                                  if j > i + 10 and lines[j].rstrip() == '}':
-                                      break
-                              break
-              section('3. InternalPrintGraphic PENUH', s3)
-
-              def s4():
-                  fp = 'Binaries/cupid/QcomPkg/Drivers/QcomChargerDxe/QcomChargerDxeLA.efi'
-                  d = open(fp, 'rb').read()
-                  ib, _, secs = parse_pe(d)
-                  w('-- QcomChargerDxeLA vtable+0x08 (0x1544..0x15a4) --')
-                  w(disasm_range(obj, fp, d, ib, secs, 0x1544, 0x15a4, 30).rstrip())
-                  w('-- QcomChargerDxeLA entry init callee (0x17f4..0x1940) --')
-                  w(disasm_range(obj, fp, d, ib, secs, 0x17f4, 0x1940, 85).rstrip())
-                  w('-- QcomChargerDxeLA refs ke [0x1c3e0] (EnableChargerFW) --')
-                  refs = find_wide_refs(d, ib, secs, (0x1c3e0,))
-                  w(f'  refs = {[(hx(v), hx(a), k) for v, a, k in refs[:20]]}')
-                  w('-- QcomChargerDxeLA external callers (bl/b/adrp+add/ptr) --')
-                  for lbl, lo, hi in [
-                      ('ChkChgFwLoadRequired', 0x2080, 0x24f4),
-                      ('LoadChgFw_PIL', 0xfd6c, 0xfdf0),
-                      ('LinkChargerFW', 0x10080, 0x10130),
-                  ]:
-                      hits = find_code_refs(d, ib, secs, lo, hi)
-                      w(f'  {lbl} ({hx(lo)}..{hx(hi)}): {[(hx(v), hx(t), k) for v, t, k in hits[:16]]}')
-              section('4. QcomChargerDxeLA (0x17f4, vtable+0x08, EnableChargerFW, callers)', s4)
-
-              def s5():
-                  fp = 'Binaries/cupid/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.efi'
-                  d = open(fp, 'rb').read()
-                  ib, _, secs = parse_pe(d)
-                  w(f'-- UsbConfigDxe tabel default @ 0x13330..0x13350 --')
-                  w(f'  {read_bytes(d, secs, ib, 0x13330, 0x20).hex(" ")}')
-                  w('-- UsbConfigDxe sebelum mode switch (0x40b0..0x4164) --')
-                  w(disasm_range(obj, fp, d, ib, secs, 0x40b0, 0x4164, 50).rstrip())
-                  w('-- UsbConfigDxe akhir mode 4 (0x4260..0x42e0) --')
-                  w(disasm_range(obj, fp, d, ib, secs, 0x4260, 0x42e0, 38).rstrip())
-                  w('-- UsbConfigDxe dynamic role switch (0x7398..0x74f0) --')
-                  w(disasm_range(obj, fp, d, ib, secs, 0x7398, 0x74f0, 90).rstrip())
-                  w('-- Strings mode/host/device/role/usbc di UsbConfigDxe + refs --')
-                  rx = re.compile(r'host|device|peripheral|dual|role|usbc|ufp|dfp|port.?mode|start.?controller|usb.?mode|otg|vbus', re.I)
-                  seen = set()
-                  ref_shown = 0
-                  for raw in re.findall(rb'[\x20-\x7e]{4,120}', d):
-                      s = raw.decode('ascii', 'ignore').strip()
-                      if s in seen or not rx.search(s):
-                          continue
-                      seen.add(s)
-                      if ref_shown < 16 and re.search(r'host|device|peripheral|dual|role|mode|usbc|ufp|dfp|startcontroller', s, re.I):
-                          starts = find_cstr_starts(d, ib, secs, s, ci=False)
-                          if starts:
-                              sva, txt = starts[0]
-                              refs = find_wide_refs(d, ib, secs, (sva,))
-                              if refs:
-                                  w(f'  @{hx(sva)} "{txt[:100]}" -> {[(hx(v), k) for v, _, k in refs[:3]]}')
-                                  ref_shown += 1
-                                  continue
-                      if len(seen) <= 50:
-                          w(f'  STR: {s[:110]}')
-              section('5. UsbConfigDxe (mode 1 vs 2 vs 3 vs 4, 0x7398, strings)', s5)
-
-              def s6():
-                  pil = 'Binaries/cupid/QcomPkg/Drivers/PILDxe/PILDxe.efi'
-                  d = open(pil, 'rb').read()
-                  ib, _, secs = parse_pe(d)
-                  w('-- PILDxe strings AUTO/RETAIL/ADSP/uefipil/ReadyToBoot + refs --')
-                  for needle in ('AUTO', 'RETAIL', 'FULL_ADSP', 'CORE_ADSP', 'uefipil', 'ProcessPil', 'LoadImage', 'ReadyToBoot', 'BootServices'):
-                      starts = find_cstr_starts(d, ib, secs, needle, ci=True)
-                      if starts:
-                          w(f'  [{needle}] {len(starts)} hit:')
-                          for sva, txt in starts[:3]:
-                              refs = find_wide_refs(d, ib, secs, (sva,))
-                              w(f'    @{hx(sva)} "{txt[:100]}" -> {[(hx(v), k) for v, _, k in refs[:4]]}')
-                              if needle == 'AUTO':
-                                  for v, _, k in refs[:1]:
-                                      if not k.startswith('ptr:'):
-                                          w(disasm_range(obj, pil, d, ib, secs, max(ib + 0x1000, v - 0x30), v + 0x48, 32).rstrip())
-                  w('-- uefiplat.cfg (PIL/ADSP/Charger/Glink/SMEM/USB/Bds) --')
-                  up = 'Binaries/cupid/RawFiles/uefiplat.cfg'
-                  if os.path.isfile(up):
-                      cnt = 0
-                      for i, ln in enumerate(open(up, encoding='utf-8', errors='ignore').read().splitlines(), 1):
-                          s_ln = ln.strip()
-                          if not s_ln or s_ln.startswith('#'):
-                              continue
-                          if re.search(r'PIL|ADSP|Charger|Glink|SMEM|USB|Bds|Boot', s_ln, re.I):
-                              w(f'  {i:3d}: {s_ln}')
-                              cnt += 1
-                              if cnt >= 45:
-                                  break
-              section('6. PILDxe [AUTO] & uefiplat.cfg', s6)
-
-      - name: Upload artefak cek-sisa-otg
-        if: always()
+      - name: Upload artefak UEFI cupid
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: cek-sisa-otg
-          path: cek_sisa_otg.txt
+          name: cupid-uefi-img
+          path: |
+            *.img
+            Build/**/cupid*.img
+            Build/**/*UEFI*.fd
+            Build/**/*.img
+            boot_cupid*.img
