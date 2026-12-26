@@ -24,7 +24,7 @@ jobs:
             sudo apt-get update && sudo apt-get install -y llvm || true
           fi
 
-      - name: Audit DXE, PmicDxeLa, PmicGlinkDxe, Diff Patch, dan AsciiPrintXY
+      - name: Audit INF, PmicGlinkDxe, QcomChargerDxeLA, UsbConfigDxe, PmicDxeLa patch, dan RawFiles
         shell: python
         run: |
           import glob
@@ -87,11 +87,11 @@ jobs:
               off = va_to_off(secs, ib, va)
               if off is None or off < 0 or off >= len(d):
                   return None
-              end = d.find(b'\x00', off, min(len(d), off + 110))
+              end = d.find(b'\x00', off, min(len(d), off + 120))
               if end == -1:
                   return None
               raw = d[off:end]
-              if 3 <= len(raw) <= 104 and all(32 <= b < 127 or b in (9, 10, 13) for b in raw):
+              if 3 <= len(raw) <= 115 and all(32 <= b < 127 or b in (9, 10, 13) for b in raw):
                   return raw.decode('ascii').replace('\n', '\\n').replace('\r', '\\r')
               return None
 
@@ -104,25 +104,7 @@ jobs:
           def hx(v):
               return f'0x{v:x}' if v is not None else 'None'
 
-          def disasm_map(obj, path, d, ib, secs, sva, eva):
-              insns = {}
-              if not obj or eva <= sva:
-                  return insns
-              sva &= ~3
-              eva = (eva + 3) & ~3
-              r = subprocess.run(
-                  [obj, '-d', f'--start-address=0x{sva:x}', f'--stop-address=0x{eva:x}', path],
-                  capture_output=True, text=True
-              )
-              for ln in (r.stdout or '').splitlines():
-                  m = re.match(r'\s*([0-9a-fA-F]+):\s+(?:[0-9a-fA-F]{8}|(?:[0-9a-fA-F]{2}\s+){4})\s*(.*)', ln)
-                  if m:
-                      va = int(m.group(1), 16)
-                      body = re.sub(r'\s*<[^>]+>', '', m.group(2)).strip()
-                      insns[va] = re.sub(r'\t+', ' ', body)
-              return insns
-
-          def disasm_range(obj, path, d, ib, secs, sva, eva, max_lines=80):
+          def disasm_range(obj, path, d, ib, secs, sva, eva, max_lines=90):
               sva &= ~3
               eva = (eva + 3) & ~3
               if not obj or eva <= sva:
@@ -156,7 +138,7 @@ jobs:
                           rn = (insn >> 5) & 0x1F
                           rd = insn & 0x1F
                           imm12 = (insn >> 10) & 0xFFF
-                          if rn in recent and va - recent[rn][0] <= 0x40:
+                          if rn in recent and va - recent[rn][0] <= 0x48:
                               addr = recent[rn][1] + imm12
                               s = read_cstr(d, secs, ib, addr)
                               if s:
@@ -167,145 +149,90 @@ jobs:
                                       note = f'  // @0x{addr:x} ({fmt_guid(gb)})'
                           if rd != rn:
                               recent.pop(rd, None)
+                      elif (insn & 0xFFC00000) in (0xF9400000, 0xF9000000):
+                          rn = (insn >> 5) & 0x1F
+                          imm12 = ((insn >> 10) & 0xFFF) * 8
+                          if rn in recent and va - recent[rn][0] <= 0x48:
+                              addr = recent[rn][1] + imm12
+                              note = f'  // [0x{addr:x}]'
                   lines.append(f'  {va:x}: {body}{note}')
                   if len(lines) >= max_lines:
                       lines.append('  ...(dipotong)')
                       break
               return '\n'.join(lines) + '\n'
 
-          def diff_files(obj, p_orig, p_pat, w):
-              if not (os.path.isfile(p_orig) and os.path.isfile(p_pat)):
-                  w(f'  (tidak lengkap: {p_orig} / {p_pat})')
-                  return
-              a = open(p_orig, 'rb').read()
-              b = open(p_pat, 'rb').read()
-              w(f'  {os.path.basename(p_orig)} len={len(a)} vs {os.path.basename(p_pat)} len={len(b)}')
-              n = min(len(a), len(b))
-              ranges = []
-              i = 0
-              while i < n:
-                  if a[i] != b[i]:
-                      j = i
-                      while j < n and a[j] != b[j]:
-                          j += 1
-                      ranges.append((i, j))
-                      i = j
-                  else:
-                      i += 1
-              if not ranges and len(a) == len(b):
-                  w('  IDENTIK')
-                  return
-              ib, _, secs = parse_pe(a)
-              w(f'  Total rentang berbeda: {len(ranges)}')
-              for s, e in ranges[:15]:
-                  va_s = off_to_va(secs, ib, s)
-                  va_e = off_to_va(secs, ib, e)
-                  w(f'  diff raw 0x{s:x}..0x{e:x} (len={e-s}) VA {hx(va_s)}..{hx(va_e)}')
-                  w(f'    orig: {a[s:min(e, s+20)].hex(" ")}')
-                  w(f'    pat : {b[s:min(e, s+20)].hex(" ")}')
-                  if va_s is not None and any(sva <= (va_s - ib) < sva + max(vsz, rsz) and (ch & 0x20000000) for _, sva, vsz, _, rsz, ch in secs):
-                      w('    -- orig disasm --')
-                      w(disasm_range(obj, p_orig, a, ib, secs, max(ib + 0x1000, va_s - 8), va_s + max(16, e - s + 8), 16).rstrip())
-                      ib2, _, secs2 = parse_pe(b)
-                      w('    -- pat  disasm --')
-                      w(disasm_range(obj, p_pat, b, ib2, secs2, max(ib2 + 0x1000, va_s - 8), va_s + max(16, e - s + 8), 16).rstrip())
-
-          def dump_strings(fp, pat, limit=50):
-              data = open(fp, 'rb').read()
-              seen = set()
-              out = []
-              rx = re.compile(pat, re.I)
-              for raw in re.findall(rb'[\x20-\x7e]{5,120}', data):
-                  s = raw.decode('ascii', 'ignore').strip()
-                  if s not in seen and rx.search(s):
-                      seen.add(s)
-                      out.append(s)
-                      if len(out) >= limit:
-                          break
-              return out
-
-          def find_str_refs(d, ib, secs, needle):
-              b = needle.encode('ascii')
-              t_vas = set()
-              pos = 0
-              while True:
-                  idx = d.find(b, pos)
-                  if idx == -1:
-                      break
-                  va = off_to_va(secs, ib, idx)
-                  if va is not None:
-                      t_vas.add(va)
-                  pos = idx + 1
+          def scan_bs_calls(d, ib, secs, target_offs=(0x80, 0x140, 0x148)):
+              tset = set(target_offs)
               hits = []
-              if not t_vas:
-                  return hits
               for _, sva, vsz, rptr, rsz, ch in secs:
                   if not (ch & 0x20000000):
                       continue
-                  pages = {}
                   for i in range(rsz // 4):
                       va = ib + sva + i * 4
                       insn = struct.unpack_from('<I', d, rptr + i * 4)[0]
-                      if (insn & 0x9F000000) == 0x90000000:
-                          rd = insn & 0x1F
-                          immlo = (insn >> 29) & 0x3
-                          immhi = (insn >> 5) & 0x7FFFF
-                          imm = (immhi << 2) | immlo
-                          if imm & (1 << 20):
-                              imm -= (1 << 21)
-                          pages[rd] = (va, (va & ~0xFFF) + (imm << 12))
-                      elif (insn & 0xFFC00000) == 0x91000000:
-                          rn = (insn >> 5) & 0x1F
-                          rd = insn & 0x1F
-                          imm12 = (insn >> 10) & 0xFFF
-                          if rn in pages and va - pages[rn][0] <= 0x40:
-                              addr = pages[rn][1] + imm12
-                              if addr in t_vas:
-                                  hits.append((va, addr))
-                          if rd != rn:
-                              pages.pop(rd, None)
+                      if (insn & 0xFFC00000) == 0xF9400000:
+                          imm = ((insn >> 10) & 0xFFF) * 8
+                          if imm in tset:
+                              # Confirm blr/br within next 6 instructions
+                              ok = False
+                              for k in range(1, 7):
+                                  if i + k < rsz // 4:
+                                      ni = struct.unpack_from('<I', d, rptr + (i + k) * 4)[0]
+                                      if (ni & 0xFFFFFC1F) in (0xD63F0000, 0xD61F0000):
+                                          ok = True
+                                          break
+                              if ok:
+                                  hits.append((va, imm))
               return hits
 
-          def dump_table_summary(obj, fp, tbl_va, max_off, w):
+          def find_guid_in_range(d, ib, secs, sva, eva):
+              out = []
+              pages = {}
+              for va in range(sva & ~3, eva & ~3, 4):
+                  off = va_to_off(secs, ib, va)
+                  if off is None or off + 4 > len(d):
+                      continue
+                  insn = struct.unpack_from('<I', d, off)[0]
+                  if (insn & 0x9F000000) == 0x90000000:
+                      rd = insn & 0x1F
+                      immlo = (insn >> 29) & 0x3
+                      immhi = (insn >> 5) & 0x7FFFF
+                      imm = (immhi << 2) | immlo
+                      if imm & (1 << 20):
+                          imm -= (1 << 21)
+                      pages[rd] = (va, (va & ~0xFFF) + (imm << 12))
+                  elif (insn & 0xFFC00000) == 0x91000000:
+                      rn = (insn >> 5) & 0x1F
+                      rd = insn & 0x1F
+                      imm12 = (insn >> 10) & 0xFFF
+                      if rn in pages and va - pages[rn][0] <= 0x48:
+                          addr = pages[rn][1] + imm12
+                          gb = read_bytes(d, secs, ib, addr, 16)
+                          if len(gb) == 16 and any(gb) and not read_cstr(d, secs, ib, addr):
+                              out.append((va, addr, gb))
+                      if rd != rn:
+                          pages.pop(rd, None)
+              return out
+
+          def dump_table_compact(obj, fp, tbl_va, max_off, w):
               d = open(fp, 'rb').read()
               ib, _, secs = parse_pe(d)
               tbl = read_bytes(d, secs, ib, tbl_va, max_off + 8)
               if len(tbl) < 0x10:
-                  w(f'  (tabel @ {hx(tbl_va)} tidak terbaca)')
                   return
               rev = struct.unpack_from('<Q', tbl, 0)[0]
-              w(f'  {fp} table @ 0x{tbl_va:x} Revision=0x{rev:x}')
-              fns = []
-              for off in range(8, min(len(tbl), max_off + 8), 8):
+              w(f'  TABLE @ 0x{tbl_va:x} Rev=0x{rev:x}')
+              for off in range(8, len(tbl), 8):
                   fn = struct.unpack_from('<Q', tbl, off)[0]
-                  if ib + 0x1000 <= fn < ib + len(d):
-                      fns.append(fn)
-              if not fns:
-                  return
-              lo, hi = min(fns), max(fns) + 0x20
-              # Map only if range is compact
-              imap = disasm_map(obj, fp, d, ib, secs, lo, min(hi, lo + 0x1800)) if hi - lo <= 0x1800 else {}
-              for off in range(8, min(len(tbl), max_off + 8), 8):
-                  fn = struct.unpack_from('<Q', tbl, off)[0]
-                  if not fn:
+                  if fn == 0:
                       w(f'    +0x{off:03x}: NULL')
-                      continue
-                  if not (ib + 0x1000 <= fn < ib + len(d)):
-                      w(f'    +0x{off:03x}: 0x{fn:x} (non-code)')
-                      continue
-                  i0 = imap.get(fn, '')
-                  i1 = imap.get(fn + 4, '')
-                  if not i0 and obj:
-                      m2 = disasm_map(obj, fp, d, ib, secs, fn, fn + 16)
-                      i0 = m2.get(fn, '')
-                      i1 = m2.get(fn + 4, '')
-                  if i1 == 'ret' and ('mov x0, xzr' in i0 or 'mov x0, #0x0' in i0 or 'mov x0, #-' in i0):
-                      w(f'    +0x{off:03x}: 0x{fn:x}  [STUB] {i0}; ret')
+                  elif ib + 0x1000 <= fn < ib + len(d):
+                      w(f'    +0x{off:03x}: 0x{fn:x}')
                   else:
-                      w(f'    +0x{off:03x}: 0x{fn:x}  [CODE] {i0} | {i1}')
+                      break
 
           obj = find_objdump()
-          with open('cek_otg_hw.txt', 'w', encoding='utf-8') as out:
+          with open('cek_jalur_vbus.txt', 'w', encoding='utf-8') as out:
               def w(s=''):
                   out.write(s + '\n')
 
@@ -317,176 +244,175 @@ jobs:
                       w('ERROR:\n' + traceback.format_exc())
 
               def s1():
-                  kw = re.compile(r'pmic|glink|charger|spmi|usb|xhci|clock|display|i2c|gpio|tlmm|adc|sdam|bob', re.I)
-                  for rel in (
-                      'Platforms/Xiaomi/cupidPkg/Include/DXE.inc',
-                      'Platforms/Xiaomi/cupidPkg/Include/APRIORI.inc',
-                  ):
-                      w(f'-- {rel} --')
-                      if not os.path.isfile(rel):
+                  infs = [
+                      'Binaries/cupid/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.inf',
+                      'Binaries/cupid/QcomPkg/Drivers/PmicDxe/PmicDxeLa.inf',
+                      'Binaries/cupid/QcomPkg/Drivers/SPMIDxe/SPMIDxe.inf',
+                      'Binaries/cupid/QcomPkg/Drivers/PmicGlinkDxe/PmicGlinkDxe.inf',
+                      'Binaries/cupid/QcomPkg/Drivers/UsbPwrCtrlDxe/UsbPwrCtrlDxe.inf',
+                      'Binaries/cupid/QcomPkg/Drivers/QcomChargerDxe/QcomChargerDxeLA.inf',
+                      'Binaries/cupid/QcomPkg/Drivers/ChargerExDxe/ChargerExDxe.inf',
+                  ]
+                  for p in infs:
+                      w(f'-- {p} --')
+                      if os.path.isfile(p):
+                          for ln in open(p, encoding='utf-8', errors='ignore'):
+                              w('  ' + ln.rstrip())
+                      else:
                           w('  (tidak ada)')
-                          continue
-                      for idx, ln in enumerate(open(rel, encoding='utf-8', errors='ignore'), 1):
-                          if kw.search(ln):
-                              w(f'  {idx:3d}: {ln.rstrip()}')
-              section('1. STATUS DRIVER DI DXE.inc & APRIORI.inc (cupid)', s1)
+              section('1. ISI .inf DRIVER KUNCI (CEK .efi vs .patched.efi)', s1)
 
+              pg_guids = {}
               def s2():
-                  fp = 'Binaries/cupid/QcomPkg/Drivers/PmicDxe/PmicDxeLa.efi'
+                  fp = 'Binaries/cupid/QcomPkg/Drivers/PmicGlinkDxe/PmicGlinkDxe.efi'
                   d = open(fp, 'rb').read()
-                  ib, _, secs = parse_pe(d)
-                  dump_table_summary(obj, fp, 0x2c460, 0x198, w)
-                  w('-- Disasm kode aktif di PmicDxeLa 0x20a58..0x20b50 --')
-                  w(disasm_range(obj, fp, d, ib, secs, 0x20a58, 0x20b50, 60))
-                  for s in ('ext-boost-vdd', 'boost-cfg-bob', 'pm_schg_driver.c', 'pm_bob_driver.c'):
-                      hits = find_str_refs(d, ib, secs, s)
-                      w(f'Refs "{s}": {[(hx(a), hx(t)) for a, t in hits[:10]]}')
-                  w('-- Strings OTG/VBUS/BOB/TYPEC/CC/BOOST/GPIO/ADSP di PmicDxeLa.efi --')
-                  for s in dump_strings(fp, r'otg|vbus|vconn|boost|bob|typec|cc|schg|usbc|role|dfp|glink|adsp|pm8350b', 60):
-                      w('  ' + s)
-              section('2. SLOT LENGKAP PmicSchgProtocol (0x2c460) & BOB/BOOST PmicDxeLa.efi', s2)
+                  ib, entry, secs = parse_pe(d)
+                  w(f'File: {fp} len={len(d)} ImageBase={hx(ib)} Entry={hx(entry)}')
+                  for nm, sva, vsz, rptr, rsz, ch in secs:
+                      w(f'  SEC {nm}: VA={hx(ib+sva)} VSize={hx(vsz)} RawOff={hx(rptr)} RawSize={hx(rsz)} Flags={hx(ch)}')
+                  calls = scan_bs_calls(d, ib, secs, (0x80, 0x140, 0x148))
+                  w(f'gBS calls (+0x80/+0x140/+0x148): {[(hx(v), hx(o)) for v, o in calls]}')
+                  shown_tbl = set()
+                  for va, imm in calls[:12]:
+                      w(f'-- Call gBS+0x{imm:x} @ 0x{va:x} --')
+                      w(disasm_range(obj, fp, d, ib, secs, max(ib + 0x1000, va - 0x48), va + 0x1c, 32).rstrip())
+                      if imm in (0x80, 0x148):
+                          for gva, addr, gb in find_guid_in_range(d, ib, secs, max(ib + 0x1000, va - 0x60), va + 4):
+                              rev = struct.unpack_from('<Q', read_bytes(d, secs, ib, addr, 8).ljust(8, b'\x00'))[0]
+                              if 0x10000 <= rev <= 0x200000 and addr not in shown_tbl:
+                                  shown_tbl.add(addr)
+                                  dump_table_compact(obj, fp, addr, 0x80, w)
+                              else:
+                                  gs = fmt_guid(gb)
+                                  pg_guids[gs] = gb
+                                  w(f'  >> GUID @ {hx(addr)} (ref {hx(gva)}): {gs}')
+                  w('-- Entry Point PmicGlinkDxe --')
+                  w(disasm_range(obj, fp, d, ib, secs, entry, entry + 0x140, 75).rstrip())
+              section('2. BEDAH PmicGlinkDxe.efi (PROTOKOL & ENTRY)', s2)
 
               def s3():
-                  pairs = [
-                      ('Binaries/cupid/QcomPkg/Drivers/PmicDxe/PmicDxeLa.efi',
-                       'Binaries/cupid/QcomPkg/Drivers/PmicDxe/PmicDxeLa.patched.efi'),
-                      ('Binaries/cupid/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.efi',
-                       'Binaries/cupid/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.patched.efi'),
-                      ('Binaries/cupid/QcomPkg/Drivers/SPMIDxe/SPMIDxe.efi',
-                       'Binaries/cupid/QcomPkg/Drivers/SPMIDxe/SPMIDxe.patched.efi'),
-                  ]
-                  for o, p in pairs:
-                      w(f'-- Diff {o} vs .patched.efi --')
-                      diff_files(obj, o, p, w)
-              section('3. DIFF BINER .efi vs .patched.efi', s3)
-
-              def s4():
-                  cands = sorted(glob.glob('Binaries/ingres/**/*PmicDxe*.efi', recursive=True))
-                  w(f'File PmicDxe ingres: {cands}')
-                  schg_guid = struct.pack('<IHH8s', 0xae6ae96e, 0x483f, 0x42ae, bytes.fromhex('9cc19fac1b584728'))
-                  for fp in cands:
-                      if '.patched.' in fp:
-                          continue
-                      d = open(fp, 'rb').read()
-                      ib, _, secs = parse_pe(d)
-                      pos = d.find(schg_guid)
-                      gva = off_to_va(secs, ib, pos) if pos != -1 else None
-                      w(f'  {fp}: GUID ae6ae96e @ raw {hx(pos)} VA {hx(gva)}')
-                      if gva is not None:
-                          # Find 0x148 InstallMultipleProtocolInterfaces near GUID ref
-                          for _, sva, vsz, rptr, rsz, ch in secs:
-                              if not (ch & 0x20000000):
-                                  continue
-                              pages = {}
-                              for i in range(rsz // 4):
-                                  va = ib + sva + i * 4
-                                  insn = struct.unpack_from('<I', d, rptr + i * 4)[0]
-                                  if (insn & 0x9F000000) == 0x90000000:
-                                      rd = insn & 0x1F
-                                      immlo = (insn >> 29) & 0x3
-                                      immhi = (insn >> 5) & 0x7FFFF
-                                      imm = (immhi << 2) | immlo
-                                      if imm & (1 << 20):
-                                          imm -= (1 << 21)
-                                      pages[rd] = (va, (va & ~0xFFF) + (imm << 12))
-                                  elif (insn & 0xFFC00000) == 0x91000000:
-                                      rn = (insn >> 5) & 0x1F
-                                      rd = insn & 0x1F
-                                      imm12 = (insn >> 10) & 0xFFF
-                                      if rn in pages and va - pages[rn][0] <= 0x40:
-                                          if pages[rn][1] + imm12 == gva:
-                                              w(f'    ref @ 0x{va:x}:')
-                                              w(disasm_range(obj, fp, d, ib, secs, max(ib + 0x1000, va - 0x20), va + 0x30, 22).rstrip())
-                                      if rd != rn:
-                                          pages.pop(rd, None)
-              section('4. CEK PmicDxeLa.efi MILIK ingres (CEK APAKAH JUGA STUB)', s4)
-
-              def s5():
+                  w(f'GUID dari PmicGlinkDxe: {list(pg_guids.keys())}')
+                  all_efi = sorted(glob.glob('Binaries/cupid/**/*.efi', recursive=True))
+                  for gs, gb in pg_guids.items():
+                      hits = []
+                      for fp in all_efi:
+                          if open(fp, 'rb').read().find(gb) != -1:
+                              hits.append(fp)
+                      if hits:
+                          w(f'GUID {gs} ada di {len(hits)} file:')
+                          for h in hits[:15]:
+                              w('  - ' + h)
+                  # Check QcomChargerDxeLA strings for OTG / VBUS / FW / Role
                   for fp in (
-                      'Binaries/cupid/QcomPkg/Drivers/PmicGlinkDxe/PmicGlinkDxe.efi',
-                      'Binaries/cupid/QcomPkg/Drivers/GLinkDxe/GLinkDxe.efi',
                       'Binaries/cupid/QcomPkg/Drivers/QcomChargerDxe/QcomChargerDxeLA.efi',
                       'Binaries/cupid/QcomPkg/Drivers/ChargerExDxe/ChargerExDxe.efi',
-                      'Binaries/cupid/QcomPkg/Drivers/SPMIDxe/SPMIDxe.efi',
                   ):
-                      w(f'-- {fp} --')
-                      if not os.path.isfile(fp):
-                          w('  (tidak ada)')
-                          continue
-                      for s in dump_strings(fp, r'otg|vbus|vconn|typec|ucsi|pd_|role|dfp|ufp|drp|boost|bob|source|sink|swap|glink|adsp|pm8350|battmngr|ucsi|charger|schg|pmicglink|spmi', 50):
-                          w('  ' + s)
-              section('5. STRINGS OTG/VBUS/TYPEC/GLINK DI DRIVER PENDUKUNG', s5)
+                      w(f'-- Strings OTG/VBUS/FW/ROLE di {os.path.basename(fp)} --')
+                      d = open(fp, 'rb').read()
+                      seen = set()
+                      for raw in re.findall(rb'[\x20-\x7e]{5,120}', d):
+                          s = raw.decode('ascii', 'ignore').strip()
+                          if s not in seen and re.search(r'otg|vbus|vconn|typec|ucsi|role|dfp|ufp|drp|boost|swap|glink|adsp|chg fw|battmngr|opcode|pd|sdam|cfg', s, re.I):
+                              seen.add(s)
+                              w('  ' + s)
+                              if len(seen) >= 55:
+                                  break
+              section('3. PEMAKAI GUID PmicGlinkDxe & STRING QcomChargerDxeLA/ChargerExDxe', s3)
+
+              def s4():
+                  fp = 'Binaries/cupid/QcomPkg/Drivers/PmicDxe/PmicDxeLa.efi'
+                  fpp = 'Binaries/cupid/QcomPkg/Drivers/PmicDxe/PmicDxeLa.patched.efi'
+                  d = open(fp, 'rb').read()
+                  dp = open(fpp, 'rb').read()
+                  ib, _, secs = parse_pe(d)
+                  w('-- String 0x281c0..0x282a0 (orig) --')
+                  w(repr(d[0x281c0:0x282a0].decode('ascii', 'replace')))
+                  w('-- String 0x281c0..0x282a0 (patched) --')
+                  w(repr(dp[0x281c0:0x282a0].decode('ascii', 'replace')))
+                  for label, a, b in (
+                      ('0x3e60..0x3eb0 (nop di patched)', 0x3e60, 0x3eb0),
+                      ('0x12f08..0x12f68 (ret 0 di patched)', 0x12f08, 0x12f68),
+                      ('0x13200..0x13330 (low->high + ext)', 0x13200, 0x13330),
+                      ('0x14da0..0x14eb0 (ext-boost-vdd / boost-cfg-bob)', 0x14da0, 0x14eb0),
+                  ):
+                      w(f'-- {label} --')
+                      w(disasm_range(obj, fp, d, ib, secs, a, b, 65).rstrip())
+              section('4. KONTEKS PATCH PmicDxeLa.patched.efi & ext-boost-vdd / boost-cfg-bob', s4)
+
+              def s5():
+                  fp = 'Binaries/cupid/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.efi'
+                  d = open(fp, 'rb').read()
+                  ib, _, secs = parse_pe(d)
+                  w('-- UsbConfigDxe 0x5180..0x5238 (lokasi patch cbz->b di .patched.efi) --')
+                  w(disasm_range(obj, fp, d, ib, secs, 0x5180, 0x5238, 55).rstrip())
+                  w('-- UsbConfigDxe 0x4130..0x41d0 (ref ke 0x13334) --')
+                  w(disasm_range(obj, fp, d, ib, secs, 0x4130, 0x41d0, 45).rstrip())
+                  fpp = 'Binaries/cupid/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.patched.efi'
+                  dp = open(fpp, 'rb').read()
+                  ib2, _, secs2 = parse_pe(dp)
+                  w(f'UsbConfigDxe.patched.efi @ 0x13320..0x1334f: {read_bytes(dp, secs2, ib2, 0x13320, 0x30).hex(" ")}')
+              section('5. KONTEKS PATCH UsbConfigDxe.efi vs .patched.efi', s5)
 
               def s6():
-                  up = 'Binaries/cupid/QcomPkg/Drivers/UsbPwrCtrlDxe/UsbPwrCtrlDxe.efi'
-                  d = open(up, 'rb').read()
+                  fp = 'Binaries/cupid/QcomPkg/Drivers/UsbPwrCtrlDxe/UsbPwrCtrlDxe.efi'
+                  d = open(fp, 'rb').read()
                   ib, _, secs = parse_pe(d)
-                  w('-- UsbPwrCtrlDxe: cari ref ke 0x5584, 0x55a0, 0x55bc, 0x55d8, 0x55f4 --')
-                  targets = {0x5584, 0x55a0, 0x55bc, 0x55d8, 0x55f4}
-                  for _, sva, vsz, rptr, rsz, ch in secs:
-                      if not (ch & 0x20000000):
-                          continue
-                      for i in range(rsz // 4):
-                          va = ib + sva + i * 4
-                          insn = struct.unpack_from('<I', d, rptr + i * 4)[0]
-                          if (insn & 0xFC000000) in (0x94000000, 0x14000000):
-                              imm26 = insn & 0x3FFFFFF
-                              if imm26 & (1 << 25):
-                                  imm26 -= (1 << 26)
-                              dst = va + (imm26 << 2)
-                              if dst in targets:
-                                  w(f'  0x{va:x} -> 0x{dst:x}')
-                  w('-- Disasm UsbPwrCtrlDxe SetSrcMaxOutputCurrent / 0x4ca0..0x4ef0 --')
-                  w(disasm_range(obj, up, d, ib, secs, 0x4ca0, 0x4ef0, 90))
-              section('6. PEMANGGIL THUNK PmicSchgProtocol DI UsbPwrCtrlDxe', s6)
+                  w('-- Dump struktur Port 0 (0x8190..0x8258, offset relatif dari 0x8190) --')
+                  base = 0x8190
+                  for off in range(0, 0xc8, 8):
+                      ch = read_bytes(d, secs, ib, base + off, 8)
+                      if any(ch):
+                          u0, u1 = struct.unpack('<II', ch)
+                          w(f'  +0x{off:02x} (VA 0x{base+off:x}): u32[0]=0x{u0:x} u32[1]=0x{u1:x}')
+                  for label, a, b in (
+                      ('0x4330..0x43d0 (Detect type 1)', 0x4330, 0x43d0),
+                      ('0x4830..0x48e0 (Detect type 2)', 0x4830, 0x48e0),
+                      ('0x4dd4..0x4ee8 (SetVconnEn)', 0x4dd4, 0x4ee8),
+                  ):
+                      w(f'-- {label} --')
+                      w(disasm_range(obj, fp, d, ib, secs, a, b, 55).rstrip())
+              section('6. UsbPwrCtrlDxe PORT 0 STRUCT, DETECT, & SetVconnEn', s6)
 
               def s7():
-                  ul = 'Mu_Basecore/MdePkg/Library/UefiLib/UefiLibPrint.c'
-                  w(f'-- {ul}:608..690 --')
-                  if os.path.isfile(ul):
-                      lines = open(ul, encoding='utf-8', errors='ignore').read().splitlines()
-                      for i in range(607, min(len(lines), 690)):
-                          w(f'  {i+1}: {lines[i]}')
-                  w('-- siapkan_cupid.py: baris AsciiPrintXY / USB1 / BootManager --')
-                  if os.path.isfile('siapkan_cupid.py'):
-                      lines = open('siapkan_cupid.py', encoding='utf-8', errors='ignore').read().splitlines()
-                      hits = [i for i, ln in enumerate(lines) if re.search(r'AsciiPrintXY|USB1|WaitCallback|BootManager', ln)]
-                      shown = set()
-                      for i in hits[:20]:
-                          for j in range(max(0, i - 1), min(len(lines), i + 3)):
-                              if j not in shown:
-                                  shown.add(j)
-                                  w(f'  {j+1}: {lines[j]}')
-              section('7. AsciiPrintXY & PATCH BootManager.c DI siapkan_cupid.py', s7)
+                  w('-- Isi Binaries/cupid/RawFiles --')
+                  rf = 'Binaries/cupid/RawFiles'
+                  if os.path.isdir(rf):
+                      for fn in sorted(os.listdir(rf)):
+                          w('  ' + fn)
+                  else:
+                      w('  (tidak ada)')
+                  w('-- File .cfg di Binaries/cupid --')
+                  for p in sorted(glob.glob('Binaries/cupid/**/*.cfg', recursive=True)):
+                      w('  ' + p)
+                  w('-- File .py di root repo & .github/workflows --')
+                  for p in sorted(glob.glob('*.py') + glob.glob('.github/workflows/*')):
+                      w('  ' + p)
+              section('7. RAWFILES, .cfg DI Binaries/cupid, & SCRIPT REPO', s7)
 
               def s8():
-                  rx = re.compile(r'PmicGlink|UsbPwrCtrl|PmicSchg|ext-boost|SetVbusEn|OtgEn|VbusBoost', re.I)
-                  found = 0
-                  for base in ('Platforms/Xiaomi', 'Silicon'):
-                      if not os.path.isdir(base):
-                          continue
-                      for root, dirs, files in os.walk(base):
-                          dirs[:] = [d for d in dirs if d != '.git']
-                          for fn in files:
-                              if not fn.endswith(('.inc', '.dsc', '.fdf', '.c', '.h', '.inf', '.cfg')):
-                                  continue
-                              fp = os.path.join(root, fn)
-                              try:
-                                  for idx, ln in enumerate(open(fp, encoding='utf-8', errors='ignore'), 1):
-                                      if rx.search(ln):
-                                          w(f'  {fp}:{idx}: {ln.rstrip()[:140]}')
-                                          found += 1
-                                          if found >= 70:
-                                              w('  ...(dipotong)')
-                                              return
-                              except Exception:
-                                  pass
-                  w(f'Total hit: {found}')
-              section('8. REFERENSI PmicGlink / UsbPwrCtrl / OTG DI REPO', s8)
+                  if os.path.isfile('siapkan_cupid.py'):
+                      w('-- siapkan_cupid.py (ringkasan patch / copy / def) --')
+                      hits = 0
+                      for i, ln in enumerate(open('siapkan_cupid.py', encoding='utf-8', errors='ignore'), 1):
+                          if re.search(r'^\s*def |UsbConfig|PmicDxe|SPMI|patched|Copy|shutil\.|DisplayDxe|ClockDxe|MemoryMap|cupid\.dsc|DXE\.inc|APRIORI', ln):
+                              w(f'  {i:3d}: {ln.rstrip()[:130]}')
+                              hits += 1
+                              if hits >= 80:
+                                  w('  ...(dipotong)')
+                                  break
+                  bm = 'Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c'
+                  w(f'-- {bm} (baris PrintXY / WaitCallback / USB) --')
+                  if os.path.isfile(bm):
+                      for i, ln in enumerate(open(bm, encoding='utf-8', errors='ignore'), 1):
+                          if re.search(r'PrintXY|WaitCallback|UsbPwr|USB boot|No handles', ln, re.I):
+                              w(f'  {i:3d}: {ln.rstrip()[:130]}')
+                  else:
+                      w('  (tidak ada)')
+              section('8. RINGKASAN siapkan_cupid.py & BootManager.c', s8)
 
-      - name: Upload artefak cek-otg-hw
+      - name: Upload artefak cek-jalur-vbus
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: cek-otg-hw
-          path: cek_otg_hw.txt
+          name: cek-jalur-vbus
+          path: cek_jalur_vbus.txt
