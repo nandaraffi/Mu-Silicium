@@ -32,7 +32,8 @@ STATIC UINTN YPos = 0;
 //
 // BDS Combo Message
 //
-STATIC CONST CHAR8 *ComboMessage = "[Volume Up] Boot Manager";
+STATIC CONST CHAR8 *ComboMessage   = "[Volume Up] Boot Manager";
+STATIC CHAR16       ComboMessageW[] = L"[Volume Up] Boot Manager";
 
 VOID
 EFIAPI
@@ -178,7 +179,12 @@ VOID
 EFIAPI
 PlatformBootManagerWaitCallback (IN UINT16 TimeoutRemain)
 {
-  EFI_GRAPHICS_OUTPUT_BLT_PIXEL Color;
+  EFI_STATUS Status;
+  UINTN      Cols;
+  UINTN      Rows;
+  UINTN      TextLen;
+  UINTN      Col;
+  UINTN      Row;
 
   // Verify Combo Message Position
   if (XPos == 0 && YPos == 0) {
@@ -190,14 +196,27 @@ PlatformBootManagerWaitCallback (IN UINT16 TimeoutRemain)
 
   // Check Remaining Timeout
   if (TimeoutRemain == Timeout || TimeoutRemain == 0) {
-    // Set Draw Color
-    UINT8 DrawColor = (TimeoutRemain == Timeout) ? 0xFF : 0x00;
+    if (gST->ConOut == NULL) {
+      return;
+    }
 
-    // Set GOP Draw Color
-    Color.Red = Color.Green = Color.Blue = DrawColor;
+    Status = gST->ConOut->QueryMode (gST->ConOut, gST->ConOut->Mode->Mode, &Cols, &Rows);
+    if (EFI_ERROR (Status)) {
+      return;
+    }
 
-    // Print Combo Message
-    AsciiPrintXY (XPos, YPos, &Color, NULL, ComboMessage);
+    TextLen = AsciiStrLen (ComboMessage);
+    Col     = (Cols > TextLen) ? (Cols - TextLen) / 2 : 0;
+    Row     = (Rows > 2) ? (Rows - 2) : 0;
+
+    gST->ConOut->EnableCursor (gST->ConOut, FALSE);
+    gST->ConOut->SetCursorPosition (gST->ConOut, Col, Row);
+    gST->ConOut->SetAttribute (
+      gST->ConOut,
+      (TimeoutRemain == Timeout) ? EFI_TEXT_ATTR (EFI_WHITE, EFI_BLACK)
+                                 : EFI_TEXT_ATTR (EFI_BLACK, EFI_BLACK)
+      );
+    gST->ConOut->OutputString (gST->ConOut, ComboMessageW);
   }
 }
 
