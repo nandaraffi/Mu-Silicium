@@ -56,7 +56,7 @@ jobs:
           set -e
           if [ -f setup_env.sh ] && [ -f build_active_devices.sh ]; then
             chmod +x setup_env.sh build_active_devices.sh
-            ./setup_env.sh
+            ./setup_env.sh -p apt
             ./build_active_devices.sh
           elif [ -f build_uefi.sh ]; then
             chmod +x build_uefi.sh
