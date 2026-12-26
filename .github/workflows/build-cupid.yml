@@ -9,6 +9,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: recursive
+          fetch-depth: 0
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -60,6 +61,198 @@ jobs:
 
       - name: Siapkan driver cupid
         run: python3 siapkan_cupid.py
+
+      - name: Terapkan patch dasar cupid (CPU Vectors, DisplayDxe, ClockDxe)
+        shell: python
+        run: |
+          import glob
+          import hashlib
+          import os
+          import re
+          import shutil
+          import subprocess
+
+          diag = []
+
+          def log(msg):
+              print(msg)
+              diag.append(msg)
+
+          def sha256(path):
+              if not os.path.isfile(path):
+                  return 'MISSING'
+              h = hashlib.sha256()
+              with open(path, 'rb') as f:
+                  for chunk in iter(lambda: f.read(65536), b''):
+                      h.update(chunk)
+              return h.hexdigest()[:16]
+
+          # 0. Simpan riwayat commit workflow lama ke diag untuk cadangan
+          r = subprocess.run(
+              ['git', 'log', '-p', '-n', '12', '--', '.github/workflows/build-cupid.yml'],
+              capture_output=True, text=True, errors='ignore'
+          )
+          git_hist = r.stdout[:30000] if r.stdout else '(kosong)'
+
+          # 1. Patch MemoryMapLib.c: tambahkan "CPU Vectors" di 0xA7600000 ukuran 0x00001000
+          roots = ['Platforms/Xiaomi/cupidPkg']
+          if not os.path.isdir(roots[0]):
+              roots = sorted(glob.glob('Platforms/**/cupid*', recursive=True))
+
+          mm_files = []
+          for rt in roots:
+              for fp in sorted(glob.glob(f'{rt}/**/*.[ch]', recursive=True)):
+                  txt = open(fp, 'r', encoding='utf-8', errors='ignore').read()
+                  if re.search(r'0x0*a7601000\b', txt, re.I) or 'CPU Vectors' in txt or 'ARM_MEMORY_REGION_DESCRIPTOR' in txt:
+                      mm_files.append(fp)
+
+          log(f'Kandidat file MemoryMap: {mm_files}')
+          cpu_vec_done = False
+          for fp in mm_files:
+              txt = open(fp, 'r', encoding='utf-8', errors='ignore').read()
+              if 'CPU Vectors' in txt:
+                  log(f'OK: "CPU Vectors" sudah ada di {fp}')
+                  cpu_vec_done = True
+                  break
+
+          if not cpu_vec_done:
+              pat = re.compile(
+                  r'^([ \t]*\{\s*"([^"]+)"\s*,\s*(0x[0-9a-fA-F]+)\s*,\s*(0x[0-9a-fA-F]+)\s*,.*?\}\s*,?[^\n]*)$',
+                  re.MULTILINE,
+              )
+              for fp in mm_files:
+                  txt = open(fp, 'r', encoding='utf-8', errors='ignore').read()
+                  matches = list(pat.finditer(txt))
+                  if not matches:
+                      continue
+                  target_m = None
+                  for m in matches:
+                      if int(m.group(3), 16) == 0xA7601000:
+                          target_m = m
+                          break
+                  if target_m is None:
+                      cands = [m for m in matches if 0xA7000000 <= int(m.group(3), 16) < 0xA8000000]
+                      if cands:
+                          target_m = cands[0]
+                  if target_m is None:
+                      continue
+
+                  overlaps = []
+                  for m in matches:
+                      b = int(m.group(3), 16)
+                      sz = int(m.group(4), 16)
+                      if b < 0xA7601000 and b + sz > 0xA7600000:
+                          overlaps.append(f'{m.group(2)} (0x{b:x}+0x{sz:x})')
+                  if overlaps:
+                      log(f'PERINGATAN: Overlap di 0xA7600000 pada {fp}: {overlaps}')
+
+                  tmpl = target_m.group(1)
+                  # Bersihkan komentar akhir di baris salinan dan pastikan koma
+                  clean_tmpl = re.sub(r'//.*$', '', tmpl)
+                  clean_tmpl = re.sub(r'/\*.*?\*/', '', clean_tmpl).rstrip()
+                  if not clean_tmpl.endswith(','):
+                      clean_tmpl += ','
+                  new_line = re.sub(
+                      r'^([ \t]*\{\s*)"[^"]+"(\s*,\s*)0x[0-9a-fA-F]+(\s*,\s*)0x[0-9a-fA-F]+',
+                      r'\g<1>"CPU Vectors"\g<2>0xA7600000\g<3>0x00001000',
+                      clean_tmpl,
+                      count=1,
+                  )
+                  if 'WRITE_BACK_XN' in new_line and re.search(r'\bWRITE_BACK\b', txt):
+                      new_line = new_line.replace('WRITE_BACK_XN', 'WRITE_BACK')
+                  if 'UNCACHED_UNBUFFERED_XN' in new_line and re.search(r'\bUNCACHED_UNBUFFERED\b', txt):
+                      new_line = new_line.replace('UNCACHED_UNBUFFERED_XN', 'UNCACHED_UNBUFFERED')
+
+                  new_txt = txt[:target_m.start(1)] + new_line + '\n' + txt[target_m.start(1):]
+                  with open(fp, 'w', encoding='utf-8') as f:
+                      f.write(new_txt)
+                  log(f'OK: Sisip CPU Vectors ke {fp}:')
+                  log(f'  Template : {tmpl}')
+                  log(f'  Inserted : {new_line}')
+                  cpu_vec_done = True
+                  break
+
+          if not cpu_vec_done:
+              log('PERINGATAN: CPU Vectors belum berhasil disisipkan otomatis.')
+              for fp in mm_files[:2]:
+                  head = '\n'.join(open(fp, 'r', encoding='utf-8', errors='ignore').read().splitlines()[:100])
+                  diag.append(f'--- CUPLIKAN {fp} ---\n{head}')
+
+          # 2. Matikan USE_CUSTOM_DISPLAY_DRIVER dan hapus DisplayDxe.inf di DXE.inc / APRIORI.inc
+          for rt in roots:
+              for ext in ('*.dsc', '*.inc', '*.fdf'):
+                  for fp in sorted(glob.glob(f'{rt}/**/{ext}', recursive=True)):
+                      txt = open(fp, 'r', encoding='utf-8', errors='ignore').read()
+                      orig = txt
+                      if fp.endswith('.dsc'):
+                          txt = re.sub(
+                              r'^([ \t]*(?:DEFINE[ \t]+)?USE_CUSTOM_DISPLAY_DRIVER[ \t]*=[ \t]*)(?:1|TRUE)\b',
+                              r'\g<1>0',
+                              txt,
+                              flags=re.MULTILINE | re.I,
+                          )
+                      base = os.path.basename(fp)
+                      if base in ('DXE.inc', 'APRIORI.inc'):
+                          kept = []
+                          for ln in txt.splitlines(True):
+                              if 'DisplayDxe.inf' in ln and not ln.lstrip().startswith('#'):
+                                  log(f'OK: Hapus baris DisplayDxe.inf di {fp}: {ln.strip()}')
+                                  continue
+                              kept.append(ln)
+                          txt = ''.join(kept)
+                      if txt != orig:
+                          with open(fp, 'w', encoding='utf-8') as f:
+                              f.write(txt)
+                          log(f'OK: File diperbarui: {fp}')
+
+          # 3. Selaraskan ClockDxe ke versi ingres (dan log hash ClockDxe / VcsDxe)
+          ing_clk = 'Binaries/ingres/QcomPkg/Drivers/ClockDxe/ClockDxe.efi'
+          cup_clk = 'Binaries/cupid/QcomPkg/Drivers/ClockDxe/ClockDxe.efi'
+          ing_vcs = 'Binaries/ingres/QcomPkg/Drivers/VcsDxe/VcsDxe.efi'
+          cup_vcs = 'Binaries/cupid/QcomPkg/Drivers/VcsDxe/VcsDxe.efi'
+          log(f'SHA256 sebelum sync: ing_clk={sha256(ing_clk)} cup_clk={sha256(cup_clk)}')
+          log(f'SHA256 VcsDxe      : ing_vcs={sha256(ing_vcs)} cup_vcs={sha256(cup_vcs)}')
+
+          if os.path.isfile(ing_clk) and os.path.isfile(cup_clk) and sha256(ing_clk) != sha256(cup_clk):
+              shutil.copy2(ing_clk, cup_clk)
+              ing_dep = os.path.splitext(ing_clk)[0] + '.depex'
+              cup_dep = os.path.splitext(cup_clk)[0] + '.depex'
+              if os.path.isfile(ing_dep):
+                  shutil.copy2(ing_dep, cup_dep)
+              log(f'OK: ClockDxe disalin dari ingres -> cupid (SHA256={sha256(cup_clk)})')
+
+          for rt in roots:
+              for base in ('DXE.inc', 'APRIORI.inc'):
+                  for fp in sorted(glob.glob(f'{rt}/**/{base}', recursive=True)):
+                      txt = open(fp, 'r', encoding='utf-8', errors='ignore').read()
+                      lines = txt.splitlines(True)
+                      changed = False
+                      new_lines = []
+                      for ln in lines:
+                          if 'ClockDxe' in ln or 'VcsDxe' in ln:
+                              log(f'  {fp}: {ln.strip()}')
+                          if 'ClockDxe' in ln and 'cupid' in ln and not ln.lstrip().startswith('#'):
+                              cand = ln.replace('cupid', 'ingres')
+                              m_p = re.search(r'((?:Binaries/)?ingres/[^\s"\'}]+)', cand)
+                              if m_p:
+                                  p_check = m_p.group(1)
+                                  if os.path.exists(p_check) or os.path.exists(os.path.join('Binaries', p_check)):
+                                      ln = cand
+                                      changed = True
+                                      log(f'OK: Alihkan ClockDxe ke ingres di {fp}: {ln.strip()}')
+                          new_lines.append(ln)
+                      if changed:
+                          with open(fp, 'w', encoding='utf-8') as f:
+                              f.write(''.join(new_lines))
+
+          with open('build_diag.txt', 'w', encoding='utf-8') as out:
+              out.write('=== DIAGNOSTIK PATCH CUPID ===\n')
+              out.write('\n'.join(diag))
+              out.write('\n\n=== GIT DIFF SEBELUM USB PATCH ===\n')
+              d_r = subprocess.run(['git', 'diff'], capture_output=True, text=True, errors='ignore')
+              out.write(d_r.stdout[:20000] if d_r.stdout else '(kosong)')
+              out.write('\n\n=== RIWAYAT build-cupid.yml ===\n')
+              out.write(git_hist)
 
       - name: Terapkan fix USB Host dan VBUS
         shell: python
@@ -326,3 +519,11 @@ jobs:
         with:
           name: uefi-cupid-usb-fix
           path: out_img/*.img
+
+      - name: Upload log diagnostik
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-cupid-diag
+          path: build_diag.txt
+          if-no-files-found: ignore
