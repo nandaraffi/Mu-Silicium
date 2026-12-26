@@ -9,7 +9,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: recursive
-          fetch-depth: 0
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -70,7 +69,6 @@ jobs:
           import os
           import re
           import shutil
-          import subprocess
 
           diag = []
 
@@ -87,13 +85,6 @@ jobs:
                       h.update(chunk)
               return h.hexdigest()[:16]
 
-          # 0. Simpan riwayat commit workflow lama ke diag untuk cadangan
-          r = subprocess.run(
-              ['git', 'log', '-p', '-n', '12', '--', '.github/workflows/build-cupid.yml'],
-              capture_output=True, text=True, errors='ignore'
-          )
-          git_hist = r.stdout[:30000] if r.stdout else '(kosong)'
-
           # 1. Patch MemoryMapLib.c: tambahkan "CPU Vectors" di 0xA7600000 ukuran 0x00001000
           roots = ['Platforms/Xiaomi/cupidPkg']
           if not os.path.isdir(roots[0]):
@@ -106,7 +97,6 @@ jobs:
                   if re.search(r'0x0*a7601000\b', txt, re.I) or 'CPU Vectors' in txt or 'ARM_MEMORY_REGION_DESCRIPTOR' in txt:
                       mm_files.append(fp)
 
-          log(f'Kandidat file MemoryMap: {mm_files}')
           cpu_vec_done = False
           for fp in mm_files:
               txt = open(fp, 'r', encoding='utf-8', errors='ignore').read()
@@ -137,17 +127,7 @@ jobs:
                   if target_m is None:
                       continue
 
-                  overlaps = []
-                  for m in matches:
-                      b = int(m.group(3), 16)
-                      sz = int(m.group(4), 16)
-                      if b < 0xA7601000 and b + sz > 0xA7600000:
-                          overlaps.append(f'{m.group(2)} (0x{b:x}+0x{sz:x})')
-                  if overlaps:
-                      log(f'PERINGATAN: Overlap di 0xA7600000 pada {fp}: {overlaps}')
-
                   tmpl = target_m.group(1)
-                  # Bersihkan komentar akhir di baris salinan dan pastikan koma
                   clean_tmpl = re.sub(r'//.*$', '', tmpl)
                   clean_tmpl = re.sub(r'/\*.*?\*/', '', clean_tmpl).rstrip()
                   if not clean_tmpl.endswith(','):
@@ -166,17 +146,12 @@ jobs:
                   new_txt = txt[:target_m.start(1)] + new_line + '\n' + txt[target_m.start(1):]
                   with open(fp, 'w', encoding='utf-8') as f:
                       f.write(new_txt)
-                  log(f'OK: Sisip CPU Vectors ke {fp}:')
-                  log(f'  Template : {tmpl}')
-                  log(f'  Inserted : {new_line}')
+                  log(f'OK: Sisip CPU Vectors ke {fp}')
                   cpu_vec_done = True
                   break
 
           if not cpu_vec_done:
               log('PERINGATAN: CPU Vectors belum berhasil disisipkan otomatis.')
-              for fp in mm_files[:2]:
-                  head = '\n'.join(open(fp, 'r', encoding='utf-8', errors='ignore').read().splitlines()[:100])
-                  diag.append(f'--- CUPLIKAN {fp} ---\n{head}')
 
           # 2. Matikan USE_CUSTOM_DISPLAY_DRIVER dan hapus DisplayDxe.inf di DXE.inc / APRIORI.inc
           for rt in roots:
@@ -196,7 +171,7 @@ jobs:
                           kept = []
                           for ln in txt.splitlines(True):
                               if 'DisplayDxe.inf' in ln and not ln.lstrip().startswith('#'):
-                                  log(f'OK: Hapus baris DisplayDxe.inf di {fp}: {ln.strip()}')
+                                  log(f'OK: Hapus DisplayDxe.inf di {fp}')
                                   continue
                               kept.append(ln)
                           txt = ''.join(kept)
@@ -205,32 +180,24 @@ jobs:
                               f.write(txt)
                           log(f'OK: File diperbarui: {fp}')
 
-          # 3. Selaraskan ClockDxe ke versi ingres (dan log hash ClockDxe / VcsDxe)
+          # 3. Selaraskan ClockDxe ke versi ingres
           ing_clk = 'Binaries/ingres/QcomPkg/Drivers/ClockDxe/ClockDxe.efi'
           cup_clk = 'Binaries/cupid/QcomPkg/Drivers/ClockDxe/ClockDxe.efi'
-          ing_vcs = 'Binaries/ingres/QcomPkg/Drivers/VcsDxe/VcsDxe.efi'
-          cup_vcs = 'Binaries/cupid/QcomPkg/Drivers/VcsDxe/VcsDxe.efi'
-          log(f'SHA256 sebelum sync: ing_clk={sha256(ing_clk)} cup_clk={sha256(cup_clk)}')
-          log(f'SHA256 VcsDxe      : ing_vcs={sha256(ing_vcs)} cup_vcs={sha256(cup_vcs)}')
-
           if os.path.isfile(ing_clk) and os.path.isfile(cup_clk) and sha256(ing_clk) != sha256(cup_clk):
               shutil.copy2(ing_clk, cup_clk)
               ing_dep = os.path.splitext(ing_clk)[0] + '.depex'
               cup_dep = os.path.splitext(cup_clk)[0] + '.depex'
               if os.path.isfile(ing_dep):
                   shutil.copy2(ing_dep, cup_dep)
-              log(f'OK: ClockDxe disalin dari ingres -> cupid (SHA256={sha256(cup_clk)})')
+              log(f'OK: ClockDxe disalin ingres -> cupid ({sha256(cup_clk)})')
 
           for rt in roots:
               for base in ('DXE.inc', 'APRIORI.inc'):
                   for fp in sorted(glob.glob(f'{rt}/**/{base}', recursive=True)):
                       txt = open(fp, 'r', encoding='utf-8', errors='ignore').read()
-                      lines = txt.splitlines(True)
                       changed = False
                       new_lines = []
-                      for ln in lines:
-                          if 'ClockDxe' in ln or 'VcsDxe' in ln:
-                              log(f'  {fp}: {ln.strip()}')
+                      for ln in txt.splitlines(True):
                           if 'ClockDxe' in ln and 'cupid' in ln and not ln.lstrip().startswith('#'):
                               cand = ln.replace('cupid', 'ingres')
                               m_p = re.search(r'((?:Binaries/)?ingres/[^\s"\'}]+)', cand)
@@ -239,62 +206,131 @@ jobs:
                                   if os.path.exists(p_check) or os.path.exists(os.path.join('Binaries', p_check)):
                                       ln = cand
                                       changed = True
-                                      log(f'OK: Alihkan ClockDxe ke ingres di {fp}: {ln.strip()}')
+                                      log(f'OK: Alihkan ClockDxe ke ingres di {fp}')
                           new_lines.append(ln)
                       if changed:
                           with open(fp, 'w', encoding='utf-8') as f:
                               f.write(''.join(new_lines))
 
           with open('build_diag.txt', 'w', encoding='utf-8') as out:
-              out.write('=== DIAGNOSTIK PATCH CUPID ===\n')
-              out.write('\n'.join(diag))
-              out.write('\n\n=== GIT DIFF SEBELUM USB PATCH ===\n')
-              d_r = subprocess.run(['git', 'diff'], capture_output=True, text=True, errors='ignore')
-              out.write(d_r.stdout[:20000] if d_r.stdout else '(kosong)')
-              out.write('\n\n=== RIWAYAT build-cupid.yml ===\n')
-              out.write(git_hist)
+              out.write('=== 1. PATCH DASAR CUPID ===\n')
+              out.write('\n'.join(diag) + '\n')
 
-      - name: Terapkan fix USB Host dan VBUS
+      - name: Terapkan fix USB Host dan VBUS (target cupid + ingres)
         shell: python
         run: |
+          import hashlib
+          import os
+          import re
           import struct
           import textwrap
 
-          # 1. Patch DefaultPrimaryPort@0x13334 di UsbConfigDxe.efi (3 -> 1: Force Host)
-          uc_p = 'Binaries/ingres/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.efi'
-          with open(uc_p, 'rb') as f:
-              d = bytearray(f.read())
+          diag = []
 
-          pe = struct.unpack_from('<I', d, 0x3C)[0]
-          nsec = struct.unpack_from('<H', d, pe + 6)[0]
-          optsz = struct.unpack_from('<H', d, pe + 20)[0]
-          ib = struct.unpack_from('<Q', d, pe + 48)[0]
-          sh = pe + 24 + optsz
-          rva = 0x13334 - ib if 0x13334 >= ib else 0x13334
-          off = None
-          for i in range(nsec):
-              s = sh + i * 40
-              vsz, sva, rsz, rptr = struct.unpack_from('<IIII', d, s + 8)
-              if sva <= rva < sva + max(vsz, rsz):
-                  cand = rptr + (rva - sva)
-                  if cand + 8 <= rptr + rsz:
-                      off = cand
-                      break
+          def log(msg):
+              print(msg)
+              diag.append(msg)
 
-          assert off is not None, 'VA 0x13334 tidak ditemukan di PE UsbConfigDxe.efi'
-          cur = bytes(d[off:off+8])
-          expected_3 = bytes.fromhex('03 00 00 00 75 73 62 63')
-          expected_1 = bytes.fromhex('01 00 00 00 75 73 62 63')
-          assert cur in (expected_3, expected_1), f'Byte tak terduga @0x13334: {cur.hex(" ")}'
-          if cur == expected_3:
-              d[off] = 0x01
-              with open(uc_p, 'wb') as f:
-                  f.write(d)
-              print(f'OK: DefaultPrimaryPort@0x13334 diubah 3 -> 1 (file offset 0x{off:x})')
-          else:
-              print(f'OK: DefaultPrimaryPort@0x13334 sudah 1 (file offset 0x{off:x})')
+          def sha256(path):
+              if not os.path.isfile(path):
+                  return 'MISSING'
+              h = hashlib.sha256()
+              with open(path, 'rb') as f:
+                  for chunk in iter(lambda: f.read(65536), b''):
+                      h.update(chunk)
+              return h.hexdigest()[:16]
 
-          # 2. Patch BootManager.c: Force Host variable, SetVbusEn(0, TRUE), StartController(0x8), ConnectController
+          def patch_usb_config_efi(path):
+              if not os.path.isfile(path):
+                  return ('MISSING', 'MISSING', 'MISSING')
+              before = sha256(path)
+              with open(path, 'rb') as f:
+                  d = bytearray(f.read())
+
+              pe = struct.unpack_from('<I', d, 0x3C)[0]
+              nsec = struct.unpack_from('<H', d, pe + 6)[0]
+              optsz = struct.unpack_from('<H', d, pe + 20)[0]
+              ib = struct.unpack_from('<Q', d, pe + 48)[0]
+              sh = pe + 24 + optsz
+              rva = 0x13334 - ib if 0x13334 >= ib else 0x13334
+              off = None
+              for i in range(nsec):
+                  s = sh + i * 40
+                  vsz, sva, rsz, rptr = struct.unpack_from('<IIII', d, s + 8)
+                  if sva <= rva < sva + max(vsz, rsz):
+                      cand = rptr + (rva - sva)
+                      if cand + 8 <= rptr + rsz:
+                          off = cand
+                          break
+
+              expected_3 = bytes.fromhex('03 00 00 00 75 73 62 63')
+              expected_1 = bytes.fromhex('01 00 00 00 75 73 62 63')
+
+              if off is not None and bytes(d[off:off+8]) in (expected_3, expected_1):
+                  cur = bytes(d[off:off+8])
+                  if cur == expected_3:
+                      d[off] = 0x01
+                      with open(path, 'wb') as f:
+                          f.write(d)
+                      return (f'PATCHED_VA@0x{off:x}', before, sha256(path))
+                  return (f'ALREADY_1_VA@0x{off:x}', before, before)
+
+              raw = bytes(d)
+              m3 = [m.start() for m in re.finditer(re.escape(expected_3), raw)]
+              m1 = [m.start() for m in re.finditer(re.escape(expected_1), raw)]
+              if len(m3) == 1 and len(m1) == 0:
+                  pos = m3[0]
+                  d[pos] = 0x01
+                  with open(path, 'wb') as f:
+                      f.write(d)
+                  return (f'PATCHED_SIG@0x{pos:x}', before, sha256(path))
+              if len(m1) == 1 and len(m3) == 0:
+                  return (f'ALREADY_1_SIG@0x{m1[0]:x}', before, before)
+              return (f'NO_MATCH(off={off},m3={len(m3)},m1={len(m1)})', before, before)
+
+          # 1. Log SHA256 semua biner USB & daya (ingres vs cupid)
+          usb_drivers = [
+              'QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.efi',
+              'QcomPkg/Drivers/UsbPwrCtrlDxe/UsbPwrCtrlDxe.efi',
+              'QcomPkg/Drivers/UsbInitDxe/UsbInitDxe.efi',
+              'QcomPkg/Drivers/XhciPciEmulationDxe/XhciPciEmulationDxe.efi',
+              'QcomPkg/Drivers/XhciDxe/XhciDxe.efi',
+              'QcomPkg/Drivers/UsbfnDwc3Dxe/UsbfnDwc3Dxe.efi',
+              'QcomPkg/Drivers/UsbDeviceDxe/UsbDeviceDxe.efi',
+              'QcomPkg/Drivers/UsbMsdDxe/UsbMsdDxe.efi',
+              'QcomPkg/Drivers/PmicGlinkDxe/PmicGlinkDxe.efi',
+              'QcomPkg/Drivers/QcomChargerDxe/QcomChargerDxeLA.efi',
+              'QcomPkg/Drivers/ChargerExDxe/ChargerExDxe.efi',
+          ]
+          diag.append('\n=== 2. PERBANDINGAN SHA256 DRIVER USB (ingres vs cupid) ===')
+          for rel in usb_drivers:
+              s_ing = sha256(os.path.join('Binaries/ingres', rel))
+              s_cup = sha256(os.path.join('Binaries/cupid', rel))
+              same = 'SAMA' if s_ing == s_cup else 'BEDA'
+              log(f'{rel}: ingres={s_ing} cupid={s_cup} [{same}]')
+
+          # 2. Patch UsbConfigDxe.efi DI KEDUA FOLDER (cupid YANG DIPAKAI BUILD + ingres cadangan)
+          diag.append('\n=== 3. HASIL PATCH UsbConfigDxe.efi ===')
+          cup_uc = 'Binaries/cupid/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.efi'
+          ing_uc = 'Binaries/ingres/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.efi'
+          cup_st, cup_b, cup_a = patch_usb_config_efi(cup_uc)
+          ing_st, ing_b, ing_a = patch_usb_config_efi(ing_uc)
+          log(f'CUPID : {cup_st}  {cup_b} -> {cup_a}')
+          log(f'INGRES: {ing_st}  {ing_b} -> {ing_a}')
+          pat_ok = 1 if cup_st.startswith(('PATCHED_', 'ALREADY_1_')) else 0
+
+          # 3. Catat baris Usb di APRIORI.inc dan DXE.inc
+          diag.append('\n=== 4. REFERENSI USB DI APRIORI.inc & DXE.inc ===')
+          for fp in (
+              'Platforms/Xiaomi/cupidPkg/Include/APRIORI.inc',
+              'Platforms/Xiaomi/cupidPkg/Include/DXE.inc',
+          ):
+              if os.path.isfile(fp):
+                  for i, ln in enumerate(open(fp, encoding='utf-8', errors='ignore'), 1):
+                      if re.search(r'Usb|Xhci|PmicGlink|Charger', ln, re.I):
+                          diag.append(f'{fp}:{i}: {ln.strip()}')
+
+          # 4. Patch BootManager.c: Force Host variable, SetVbusEn, StartController, ConnectController, dan HUD permanen
           bm_p = 'Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c'
           with open(bm_p, 'r', encoding='utf-8') as f:
               src = f.read()
@@ -325,13 +361,49 @@ jobs:
                 0x882f8c2b, 0x9646, 0x435f, { 0x8d, 0xe5, 0xf2, 0x08, 0xff, 0x80, 0xc1, 0xbd }
               };
 
-              STATIC EFI_STATUS mCupidVarStatus   = EFI_NOT_FOUND;
-              STATIC EFI_STATUS mCupidVbusStatus  = EFI_NOT_FOUND;
-              STATIC EFI_STATUS mCupidStartStatus = EFI_NOT_FOUND;
-              STATIC EFI_STATUS mCupidConnStatus  = EFI_NOT_FOUND;
-              STATIC UINT32     mCupidCfgCount    = 0;
-              STATIC UINT32     mCupidModeBefore  = 99;
-              STATIC UINT32     mCupidModeAfter   = 99;
+              STATIC EFI_GUID mCupidPciIoGuid = {
+                0x4cf5b200, 0x68b8, 0x4ca5, { 0x9e, 0xec, 0xb2, 0x3e, 0x3f, 0x50, 0x02, 0x9a }
+              };
+
+              STATIC EFI_GUID mCupidUsb2HcGuid = {
+                0x3e745226, 0x9818, 0x45b6, { 0xa2, 0xac, 0xd7, 0xcd, 0x0e, 0x8b, 0xa2, 0xbc }
+              };
+
+              STATIC EFI_GUID mCupidUsbIoGuid = {
+                0x2b2f68d6, 0x0cd2, 0x44cf, { 0x8e, 0x8b, 0xbb, 0xa2, 0x0b, 0x1b, 0x5b, 0x75 }
+              };
+
+              STATIC EFI_GRAPHICS_OUTPUT_PROTOCOL *mCupidGop         = NULL;
+              STATIC EFI_STATUS                    mCupidVarStatus   = EFI_NOT_FOUND;
+              STATIC EFI_STATUS                    mCupidVbusStatus  = EFI_NOT_FOUND;
+              STATIC EFI_STATUS                    mCupidStartStatus = EFI_NOT_FOUND;
+              STATIC EFI_STATUS                    mCupidConnStatus  = EFI_NOT_FOUND;
+              STATIC UINT32                        mCupidCfgCount    = 0;
+              STATIC UINT32                        mCupidCoreType    = 99;
+              STATIC UINT32                        mCupidModeBefore  = 99;
+              STATIC UINT32                        mCupidModeAfter   = 99;
+              STATIC UINT32                        mCupidPciCount    = 0;
+              STATIC UINT32                        mCupidHcCount     = 0;
+              STATIC UINT32                        mCupidIoCount     = 0;
+              STATIC UINT32                        mCupidPatchOk     = __CUPID_PAT_OK__;
+
+              STATIC
+              UINT32
+              CountCupidHandlesByGuid (
+                IN EFI_GUID  *Guid
+              )
+              {
+                EFI_STATUS   Status;
+                EFI_HANDLE  *Handles = NULL;
+                UINTN        Count   = 0;
+
+                Status = gBS->LocateHandleBuffer (ByProtocol, Guid, NULL, &Count, &Handles);
+                if (!EFI_ERROR (Status) && Handles != NULL) {
+                  gBS->FreePool (Handles);
+                  return (UINT32)Count;
+                }
+                return 0;
+              }
 
               STATIC
               VOID
@@ -350,7 +422,7 @@ jobs:
                 UINTN        Count     = 0;
                 UINTN        Index;
 
-                // Pastikan UsbConfigPrimaryPort = 1 (Force Host) bila NVRAM menyimpan nilai lain
+                // Pastikan UsbConfigPrimaryPort = 1 (Force Host) di NVRAM
                 Status = gRT->GetVariable (
                                 L"UsbConfigPrimaryPort",
                                 &mCupidUsbVarVendorGuid,
@@ -396,7 +468,7 @@ jobs:
                     *(QCOM_USB_PWR_CTRL_SET_VBUS_EN *)((UINT8 *)PwrCtrl + 0x50);
                   if (*(UINT64 *)PwrCtrl >= 0x10001 && SetVbusEn != NULL) {
                     mCupidVbusStatus = SetVbusEn (PwrCtrl, 0, TRUE);
-                    gBS->Stall (100000);
+                    gBS->Stall (200000);
                   } else {
                     mCupidVbusStatus = EFI_UNSUPPORTED;
                   }
@@ -421,6 +493,7 @@ jobs:
                       UINT32 CoreType = *(UINT32 *)((UINT8 *)UsbCfg + 0x88);
                       UINT32 ModeType = *(UINT32 *)((UINT8 *)UsbCfg + 0x8c);
                       if (Index == 0) {
+                        mCupidCoreType   = CoreType;
                         mCupidModeBefore = ModeType;
                         mCupidModeAfter  = ModeType;
                       }
@@ -447,9 +520,68 @@ jobs:
                 } else {
                   mCupidConnStatus = Status;
                 }
+
+                // Pastikan VBUS tetap aktif lalu hubungkan ulang USB2_HC bila ada
+                if (PwrCtrl != NULL && *(UINT64 *)PwrCtrl >= 0x10001) {
+                  QCOM_USB_PWR_CTRL_SET_VBUS_EN SetVbusEn =
+                    *(QCOM_USB_PWR_CTRL_SET_VBUS_EN *)((UINT8 *)PwrCtrl + 0x50);
+                  if (SetVbusEn != NULL) {
+                    SetVbusEn (PwrCtrl, 0, TRUE);
+                  }
+                }
+                gBS->Stall (300000);
+
+                Status = gBS->LocateHandleBuffer (ByProtocol, &mCupidUsb2HcGuid, NULL, &Count, &Handles);
+                if (!EFI_ERROR (Status) && Handles != NULL) {
+                  for (Index = 0; Index < Count; Index++) {
+                    gBS->ConnectController (Handles[Index], NULL, NULL, TRUE);
+                  }
+                  gBS->FreePool (Handles);
+                }
+
+                mCupidPciCount = CountCupidHandlesByGuid (&mCupidPciIoGuid);
+                mCupidHcCount  = CountCupidHandlesByGuid (&mCupidUsb2HcGuid);
+                mCupidIoCount  = CountCupidHandlesByGuid (&mCupidUsbIoGuid);
               }
 
-              ''').lstrip('\n')
+              STATIC
+              VOID
+              DrawCupidUsbDiag (
+                IN EFI_GRAPHICS_OUTPUT_PROTOCOL  *Gop
+              )
+              {
+                CHAR8                          Msg[160];
+                EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Color;
+                UINT32                         H;
+
+                if (Gop == NULL) {
+                  gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&Gop);
+                }
+                if (Gop == NULL || Gop->Mode == NULL || Gop->Mode->Info == NULL) {
+                  return;
+                }
+
+                mCupidPciCount = CountCupidHandlesByGuid (&mCupidPciIoGuid);
+                mCupidHcCount  = CountCupidHandlesByGuid (&mCupidUsb2HcGuid);
+                mCupidIoCount  = CountCupidHandlesByGuid (&mCupidUsbIoGuid);
+
+                H              = Gop->Mode->Info->VerticalResolution;
+                Color.Red      = 0xFF;
+                Color.Green    = 0xFF;
+                Color.Blue     = 0xFF;
+                Color.Reserved = 0x00;
+
+                AsciiSPrint (Msg, sizeof (Msg), "USB1: Pat=%u V=%r Var=%r C=%u Ct=%u", mCupidPatchOk, mCupidVbusStatus, mCupidVarStatus, mCupidCfgCount, mCupidCoreType);
+                AsciiPrintXY (24, H * 41 / 50, &Color, NULL, "%a", Msg);
+
+                AsciiSPrint (Msg, sizeof (Msg), "USB2: M=%u->%u S=%r Cn=%r", mCupidModeBefore, mCupidModeAfter, mCupidStartStatus, mCupidConnStatus);
+                AsciiPrintXY (24, H * 43 / 50, &Color, NULL, "%a", Msg);
+
+                AsciiSPrint (Msg, sizeof (Msg), "USB3: Pci=%u Usb2Hc=%u UsbIo=%u", mCupidPciCount, mCupidHcCount, mCupidIoCount);
+                AsciiPrintXY (24, H * 45 / 50, &Color, NULL, "%a", Msg);
+              }
+
+              ''').lstrip('\n').replace('__CUPID_PAT_OK__', str(pat_ok))
 
               anchor_fn = 'VOID\nEFIAPI\nPlatformBootManagerBeforeConsole ()'
               anchor_sig = 'EfiEventGroupSignal (&gUsbControllerInitGuid);'
@@ -469,35 +601,27 @@ jobs:
               status_draw = textwrap.dedent(r'''
               DeviceBootManagerAfterConsole ();
 
-                // Tampilkan ringkasan diagnostik USB singkat di atas pesan Boot Manager
-                if (GopProtocol != NULL) {
-                  CHAR8                          UsbMsg[160];
-                  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  UsbColor;
-                  UINT32                         UsbY = GopProtocol->Mode->Info->VerticalResolution * 45 / 50;
-
-                  UsbColor.Red = UsbColor.Green = UsbColor.Blue = 0xFF;
-                  AsciiSPrint (
-                    UsbMsg,
-                    sizeof (UsbMsg),
-                    "USB: V=%r Var=%r C=%u M=%u->%u S=%r Cn=%r",
-                    mCupidVbusStatus,
-                    mCupidVarStatus,
-                    mCupidCfgCount,
-                    mCupidModeBefore,
-                    mCupidModeAfter,
-                    mCupidStartStatus,
-                    mCupidConnStatus
-                    );
-                  AsciiPrintXY (24, UsbY, &UsbColor, NULL, "%a", UsbMsg);
-                }''').lstrip('\n')
-
+                mCupidGop = GopProtocol;
+                DrawCupidUsbDiag (mCupidGop);''').lstrip('\n')
               src = src.replace(anchor_after, status_draw, 1)
+
+              wait_re = re.compile(r'(AsciiPrintXY \(XPos, YPos, &Color, NULL, ComboMessage\);\s*\})')
+              if wait_re.search(src):
+                  src = wait_re.sub(
+                      r'\1\n\n  if (TimeoutRemain != 0) {\n    DrawCupidUsbDiag (mCupidGop);\n  }',
+                      src,
+                      count=1,
+                  )
+                  log('OK: BootManager.c WaitCallback ikut menampilkan USB1/USB2/USB3')
 
               with open(bm_p, 'w', encoding='utf-8') as f:
                   f.write(src)
-              print('OK: BootManager.c berhasil dipatch dengan ForceCupidUsbHostAndVbus')
+              log(f'OK: BootManager.c berhasil dipatch (Pat={pat_ok})')
           else:
-              print('OK: BootManager.c sudah terpatch sebelumnya')
+              log('OK: BootManager.c sudah terpatch sebelumnya')
+
+          with open('build_diag.txt', 'a', encoding='utf-8') as out:
+              out.write('\n'.join(diag) + '\n')
 
       - name: Build UEFI cupid (DEBUG)
         run: |
