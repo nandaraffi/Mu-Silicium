@@ -50,11 +50,15 @@ jobs:
           elif [ -f pip-requirements.txt ]; then
             pip3 install --break-system-packages -r pip-requirements.txt
           fi
-
+          
       - name: Build UEFI cupid
         run: |
           set -e
-          if [ -f build_uefi.sh ]; then
+          if [ -f setup_env.sh ] && [ -f build_active_devices.sh ]; then
+            chmod +x setup_env.sh build_active_devices.sh
+            ./setup_env.sh
+            ./build_active_devices.sh
+          elif [ -f build_uefi.sh ]; then
             chmod +x build_uefi.sh
             ./build_uefi.sh -d cupid -r DEBUG
           elif [ -f Resources/Scripts/cupid.sh ]; then
