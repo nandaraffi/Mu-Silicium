@@ -90,6 +90,18 @@ for f in os.listdir('Binaries/cupid/RawFiles'):
     else:
         print('RAW PAKAI INGRES', f)
 
+pil_cfg = os.path.join('Binaries', 'cupid', 'RawFiles', 'uefipil.cfg')
+if os.path.isfile(pil_cfg):
+    txt = open(pil_cfg, 'r', encoding='utf-8', errors='ignore').read()
+    m_auto = re.search(r'(\[AUTO\]\s*\r?\n\s*ABL\s*\r?\n)', txt)
+    if m_auto and 'FULL_ADSP' not in txt.split('[AUTO]', 1)[1].split('[', 1)[0]:
+        txt = txt.replace(m_auto.group(1), m_auto.group(1) + 'FULL_ADSP\n', 1)
+        with open(pil_cfg, 'w', encoding='utf-8') as f:
+            f.write(txt)
+        print('PATCH OK uefipil.cfg (AUTO FULL_ADSP)')
+    else:
+        print('SKIP uefipil.cfg (FULL_ADSP sudah ada atau blok AUTO tidak cocok)')
+
 for p in glob.glob('Platforms/Xiaomi/cupidPkg/**/*', recursive=True):
     if os.path.isfile(p):
         tulis(p, baca(p).replace(b'Binaries/ingres/', b'Binaries/cupid/'))
